@@ -1,0 +1,649 @@
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import {
+  LocalAudioTrack,
+  Participant,
+  Room,
+  RoomEvent,
+  Track,
+  type RemoteTrackPublication,
+  type TrackPublication,
+} from 'livekit-client';
+import {
+  Maximize2,
+  Mic,
+  MicOff,
+  Monitor,
+  MonitorOff,
+  PhoneOff,
+  ShieldCheck,
+  Video,
+  VideoOff,
+  Volume2,
+  VolumeX,
+  Minimize2,
+} from 'lucide-react';
+import { api, getLiveKitWsUrl } from '../api';
+import {
+  captureMicrophoneWithNoiseSuppression,
+  type ProcessedAudioCapture,
+} from '../audio/noiseSuppression';
+import type { UserAudioSettings } from '../audio/audioSettings';
+import type { Channel } from '../types';
+
+export interface VoiceRoomHandle {
+  toggleMic: () => void;
+  toggleAudio: () => void;
+  toggleScreen: () => void;
+}
+
+interface Props {
+  channel: Channel;
+  audioSettings: UserAudioSettings;
+  onUpdateParticipantVolume: (identity: string, volume: number) => void;
+  onDisconnected: () => void;
+  onConnectionChange: (channelId: string | null) => void;
+  onMicChange?: (enabled: boolean) => void;
+  onAudioChange?: (enabled: boolean) => void;
+  onScreenChange?: (enabled: boolean) => void;
+}
+
+interface MediaTile {
+  key: string;
+  participant: Participant;
+  videoTrack?: Track;
+  isScreen: boolean;
+  isSpeaking: boolean;
+}
+
+function VideoSurface({ track }: { track: Track }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    track.attach(el);
+    return () => {
+      track.detach(el);
+    };
+  }, [track]);
+  return <video ref={ref} autoPlay playsInline muted />;
+}
+
+function AudioSink({
+  track,
+  outputDeviceId,
+  volume,
+}: {
+  track: Track;
+  outputDeviceId: string;
+  volume: number;
+}) {
+  const ref = useRef<HTMLAudioElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    track.attach(el);
+    return () => {
+      track.detach(el);
+    };
+  }, [track]);
+
+  useEffect(() => {
+    const el = ref.current as (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (!el || typeof el.setSinkId !== 'function') return;
+    const sinkId = outputDeviceId === 'default' ? '' : outputDeviceId;
+    el.setSinkId(sinkId).catch(() => { });
+  }, [outputDeviceId]);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.volume = Math.max(0, Math.min(1, volume));
+  }, [volume]);
+
+  return <audio ref={ref} autoPlay />;
+}
+
+export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
+  {
+    channel,
+    audioSettings,
+    onUpdateParticipantVolume,
+    onDisconnected,
+    onConnectionChange,
+    onMicChange,
+    onAudioChange,
+    onScreenChange,
+  },
+  ref
+) {
+  const [status, setStatus] = useState<'connecting' | 'connected' | 'error'>('connecting');
+  const [errorMsg, setErrorMsg] = useState('');
+  const [micEnabled, setMicEnabled] = useState(true);
+  const [audioEnabled, setAudioEnabled] = useState(true);
+  const [camEnabled, setCamEnabled] = useState(false);
+  const [screenEnabled, setScreenEnabled] = useState(false);
+  const [rnnoiseEnabled, setRnnoiseEnabled] = useState(true);
+  const [rnnoiseActive, setRnnoiseActive] = useState(false);
+  // fullscreen: a specific tile key is fullscreen inside the monitor
+  const [fullscreenTileKey, setFullscreenTileKey] = useState<string | null>(null);
+  // expanded: voice room fills the main content area (sidebar still visible)
+  const [expanded, setExpanded] = useState(false);
+  const [, setRenderTick] = useState(0);
+
+  const roomRef = useRef<Room | null>(null);
+  const audioCaptureRef = useRef<ProcessedAudioCapture | null>(null);
+  const publishedAudioRef = useRef<LocalAudioTrack | null>(null);
+
+  const forceRefresh = () => setRenderTick((t) => t + 1);
+
+  // Expose controls to parent via ref
+  useImperativeHandle(ref, () => ({
+    toggleMic: () => toggleMic(),
+    toggleAudio: () => toggleAudio(),
+    toggleScreen: () => toggleScreenShare(),
+  }));
+
+  useEffect(() => {
+    let cancelled = false;
+    const room = new Room({
+      adaptiveStream: false,
+      dynacast: false,
+    });
+    roomRef.current = room;
+
+    const events = [
+      RoomEvent.ParticipantConnected,
+      RoomEvent.ParticipantDisconnected,
+      RoomEvent.TrackSubscribed,
+      RoomEvent.TrackUnsubscribed,
+      RoomEvent.LocalTrackPublished,
+      RoomEvent.LocalTrackUnpublished,
+      RoomEvent.ActiveSpeakersChanged,
+      RoomEvent.TrackMuted,
+      RoomEvent.TrackUnmuted,
+    ];
+    events.forEach((ev) => room.on(ev, forceRefresh));
+
+    // Keep speaking state updated even when noise suppression is off
+    room.on(RoomEvent.ActiveSpeakersChanged, () => {
+      forceRefresh();
+    });
+
+    room.on(RoomEvent.Disconnected, () => {
+      if (!cancelled) {
+        onConnectionChange(null);
+      }
+    });
+
+    (async () => {
+      try {
+        setStatus('connecting');
+        const { token } = await api.getLiveKitToken(channel.id);
+        await room.connect(getLiveKitWsUrl(), token);
+        if (cancelled) {
+          await room.disconnect();
+          return;
+        }
+
+        const capture = await captureMicrophoneWithNoiseSuppression({
+          enableRnnoise: true,
+          deviceId: audioSettings.inputDeviceId,
+          micVolume: audioSettings.micVolume / 100,
+          micSensitivity: audioSettings.micSensitivity,
+        });
+        if (cancelled) {
+          await capture.cleanup();
+          await room.disconnect();
+          return;
+        }
+
+        audioCaptureRef.current = capture;
+        setRnnoiseActive(capture.rnnoiseActive);
+
+        const localAudio = new LocalAudioTrack(capture.track, undefined, false);
+        publishedAudioRef.current = localAudio;
+        await room.localParticipant.publishTrack(localAudio, {
+          source: Track.Source.Microphone,
+        });
+
+        setStatus('connected');
+        onConnectionChange(channel.id);
+        forceRefresh();
+      } catch (err) {
+        if (!cancelled) {
+          setStatus('error');
+          setErrorMsg(
+            err instanceof Error
+              ? err.message
+              : 'Falha ao conectar à sala de áudio/vídeo. Verifique se o LiveKit SFU está rodando.'
+          );
+          onConnectionChange(null);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      onConnectionChange(null);
+      publishedAudioRef.current?.stop();
+      audioCaptureRef.current?.cleanup().catch(() => { });
+      room.disconnect().catch(() => { });
+    };
+  }, [channel.id]);
+
+  // Live-update microphone volume and sensitivity when settings change
+  useEffect(() => {
+    audioCaptureRef.current?.setVolume(audioSettings.micVolume / 100);
+  }, [audioSettings.micVolume]);
+
+  useEffect(() => {
+    audioCaptureRef.current?.setSensitivity(audioSettings.micSensitivity);
+  }, [audioSettings.micSensitivity]);
+
+  // Re-capture microphone when inputDeviceId changes while connected
+  const prevInputDeviceRef = useRef(audioSettings.inputDeviceId);
+  useEffect(() => {
+    if (prevInputDeviceRef.current === audioSettings.inputDeviceId) return;
+    prevInputDeviceRef.current = audioSettings.inputDeviceId;
+
+    const room = roomRef.current;
+    if (!room || status !== 'connected') return;
+
+    (async () => {
+      try {
+        if (publishedAudioRef.current) {
+          await room.localParticipant.unpublishTrack(publishedAudioRef.current, true);
+        }
+        await audioCaptureRef.current?.cleanup();
+
+        const capture = await captureMicrophoneWithNoiseSuppression({
+          enableRnnoise: rnnoiseEnabled,
+          deviceId: audioSettings.inputDeviceId,
+          micVolume: audioSettings.micVolume / 100,
+          micSensitivity: audioSettings.micSensitivity,
+        });
+        audioCaptureRef.current = capture;
+        setRnnoiseActive(capture.rnnoiseActive);
+
+        const localAudio = new LocalAudioTrack(capture.track, undefined, false);
+        if (!micEnabled) {
+          await localAudio.mute();
+        }
+        publishedAudioRef.current = localAudio;
+        await room.localParticipant.publishTrack(localAudio, {
+          source: Track.Source.Microphone,
+        });
+        forceRefresh();
+      } catch (err) {
+        console.warn('[Pasto Audio] Falha ao trocar dispositivo de entrada:', err);
+      }
+    })();
+  }, [audioSettings.inputDeviceId, status]);
+
+  async function toggleMic() {
+    const pub = publishedAudioRef.current;
+    if (!pub) return;
+    if (micEnabled) {
+      await pub.mute();
+      setMicEnabled(false);
+      onMicChange?.(false);
+    } else {
+      await pub.unmute();
+      setMicEnabled(true);
+      onMicChange?.(true);
+    }
+    forceRefresh();
+  }
+
+  function toggleAudio() {
+    const next = !audioEnabled;
+    setAudioEnabled(next);
+    onAudioChange?.(next);
+    forceRefresh();
+  }
+
+  async function toggleRnnoise() {
+    const room = roomRef.current;
+    if (!room || status !== 'connected') return;
+    const next = !rnnoiseEnabled;
+    setRnnoiseEnabled(next);
+
+    if (publishedAudioRef.current) {
+      await room.localParticipant.unpublishTrack(publishedAudioRef.current, true);
+    }
+    await audioCaptureRef.current?.cleanup();
+
+    const capture = await captureMicrophoneWithNoiseSuppression({
+      enableRnnoise: next,
+      deviceId: audioSettings.inputDeviceId,
+      micVolume: audioSettings.micVolume / 100,
+      micSensitivity: audioSettings.micSensitivity,
+    });
+    audioCaptureRef.current = capture;
+    setRnnoiseActive(capture.rnnoiseActive);
+
+    const localAudio = new LocalAudioTrack(capture.track, undefined, false);
+    if (!micEnabled) {
+      await localAudio.mute();
+    }
+    publishedAudioRef.current = localAudio;
+    await room.localParticipant.publishTrack(localAudio);
+    forceRefresh();
+  }
+
+  async function toggleCamera() {
+    const room = roomRef.current;
+    if (!room || status !== 'connected') return;
+    const next = !camEnabled;
+    await room.localParticipant.setCameraEnabled(next);
+    setCamEnabled(next);
+    forceRefresh();
+  }
+
+  async function toggleScreenShare() {
+    const room = roomRef.current;
+    if (!room || status !== 'connected') return;
+    const next = !screenEnabled;
+    try {
+      await room.localParticipant.setScreenShareEnabled(
+        next,
+        {
+          audio: true,
+          // Higher quality settings for screen share
+          // resolution: { width: 1280, height: 720, frameRate: 30 },
+          contentHint: 'detail',
+        },
+        {
+          simulcast: false,
+          screenShareEncoding: {
+            maxBitrate: 8_000_000,
+            maxFramerate: 30,
+            priority: 'high',
+          },
+        }
+      );
+      setScreenEnabled(next);
+      onScreenChange?.(next);
+      forceRefresh();
+    } catch {
+      // User cancelled screen picker
+    }
+  }
+
+  async function handleDisconnect() {
+    await roomRef.current?.disconnect();
+    onConnectionChange(null);
+    onDisconnected();
+  }
+
+  const room = roomRef.current;
+  const participants: Participant[] = room
+    ? [room.localParticipant, ...Array.from(room.remoteParticipants.values())]
+    : [];
+
+  // Collect active speakers for speaking detection (works with or without RNNoise)
+  const activeSpeakerIdentities = new Set(
+    room?.activeSpeakers?.map((p) => p.identity) ?? []
+  );
+
+  const tiles: MediaTile[] = [];
+  const remoteAudioTracks: { track: Track; volumeKey: string }[] = [];
+
+  for (const p of participants) {
+    const pubs = Array.from(p.trackPublications.values()) as TrackPublication[];
+    const camPub = pubs.find((t) => t.source === Track.Source.Camera && t.track && !t.isMuted);
+    const screenPub = pubs.find((t) => t.source === Track.Source.ScreenShare && t.track);
+
+    // Use both p.isSpeaking and activeSpeakers set to reliably detect speech
+    const isSpeaking = p.isSpeaking || activeSpeakerIdentities.has(p.identity);
+
+    tiles.push({
+      key: `cam-${p.identity}`,
+      participant: p,
+      videoTrack: camPub?.track,
+      isScreen: false,
+      isSpeaking,
+    });
+
+    if (screenPub?.track) {
+      tiles.push({
+        key: `scr-${p.identity}`,
+        participant: p,
+        videoTrack: screenPub.track,
+        isScreen: true,
+        isSpeaking: false,
+      });
+    }
+
+    if (p !== room?.localParticipant) {
+      for (const pub of pubs as RemoteTrackPublication[]) {
+        if (pub.kind === Track.Kind.Audio && pub.track) {
+          const volumeKey =
+            pub.source === Track.Source.ScreenShareAudio
+              ? `screen-${p.identity}`
+              : p.identity;
+          remoteAudioTracks.push({
+            track: pub.track,
+            volumeKey,
+          });
+        }
+      }
+    }
+  }
+
+  const fullscreenTile = fullscreenTileKey ? tiles.find((t) => t.key === fullscreenTileKey) : null;
+
+  return (
+    <div className={`voice-room${expanded ? ' voice-room-expanded' : ''}`}>
+      <header className="main-header" style={{ background: '#1e1f22' }}>
+        <div className="main-header-title">
+          <Volume2 size={19} color="var(--green)" />
+          <span>{channel.name}</span>
+          {status === 'connected' && (
+            <span style={{ fontSize: 12, color: 'var(--green)', fontWeight: 500 }}>
+              • Conectado ({participants.length})
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          {rnnoiseActive && (
+            <span style={{ fontSize: 12, color: '#4ade80', display: 'flex', alignItems: 'center', gap: 4 }}>
+              <ShieldCheck size={15} /> RNNoise Ativo
+            </span>
+          )}
+          <button
+            className="icon-btn"
+            title={expanded ? 'Restaurar tamanho' : 'Expandir sala (manter barra lateral)'}
+            onClick={() => setExpanded((v) => !v)}
+            style={{ color: expanded ? 'var(--brand)' : undefined }}
+          >
+            {expanded ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+          </button>
+        </div>
+      </header>
+
+      {status === 'connecting' && (
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <p style={{ color: 'var(--text-muted)' }}>Conectando à sala de áudio e vídeo...</p>
+        </div>
+      )}
+
+      {status === 'error' && (
+        <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24 }}>
+          <div className="error-banner" style={{ maxWidth: 480 }}>
+            {errorMsg}
+          </div>
+        </div>
+      )}
+
+      {status === 'connected' && (
+        <>
+          {/* Fullscreen tile overlay */}
+          {fullscreenTile && (
+            <div className="tile-fullscreen-overlay">
+              <div className="tile-fullscreen-inner">
+                {fullscreenTile.videoTrack ? (
+                  <VideoSurface track={fullscreenTile.videoTrack} />
+                ) : (
+                  <div className="avatar-circle" style={{ width: 96, height: 96, fontSize: 36 }}>
+                    {(fullscreenTile.participant.name || fullscreenTile.participant.identity)[0]?.toUpperCase() ?? 'U'}
+                  </div>
+                )}
+                <div className="tile-label">
+                  <span>
+                    {fullscreenTile.isScreen
+                      ? `${fullscreenTile.participant.name || fullscreenTile.participant.identity} (Tela)`
+                      : fullscreenTile.participant.name || fullscreenTile.participant.identity}
+                  </span>
+                </div>
+                <button
+                  className="tile-fullscreen-exit"
+                  onClick={() => setFullscreenTileKey(null)}
+                  title="Sair da tela cheia"
+                >
+                  <Minimize2 size={18} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="media-grid">
+            {tiles.map((tile) => {
+              const name = tile.participant.name || tile.participant.identity;
+              const initial = name[0]?.toUpperCase() ?? 'U';
+              const isLocal = tile.participant === room?.localParticipant;
+              const pubs = Array.from(tile.participant.trackPublications.values()) as TrackPublication[];
+              const micPub = pubs.find(
+                (t) =>
+                  t.source === Track.Source.Microphone ||
+                  (t.kind === Track.Kind.Audio && t.source !== Track.Source.ScreenShareAudio)
+              );
+              const isMicMuted = isLocal ? !micEnabled : micPub ? micPub.isMuted : false;
+              const volumeKey = tile.isScreen
+                ? `screen-${tile.participant.identity}`
+                : tile.participant.identity;
+              const participantVol =
+                audioSettings.participantVolumes[volumeKey] ?? 100;
+
+              return (
+                <div
+                  key={tile.key}
+                  className={`media-tile ${tile.isSpeaking ? 'speaking' : ''} ${tile.isScreen ? 'screen' : ''}`}
+                >
+                  {tile.videoTrack ? (
+                    <VideoSurface track={tile.videoTrack} />
+                  ) : (
+                    <div className="avatar-circle">{initial}</div>
+                  )}
+                  <div className="tile-label">
+                    <span>{tile.isScreen ? `${name} (Tela)` : name}</span>
+                    {!tile.isScreen && isMicMuted && (
+                      <MicOff size={14} className="muted-icon" aria-label="Microfone mudo" />
+                    )}
+                  </div>
+                  {/* Fullscreen button on each tile */}
+                  <button
+                    className="tile-fullscreen-btn"
+                    title="Tela cheia no monitor"
+                    onClick={() => setFullscreenTileKey(tile.key === fullscreenTileKey ? null : tile.key)}
+                  >
+                    <Maximize2 size={14} />
+                  </button>
+                  {!isLocal && (
+                    <div
+                      className="tile-volume-control"
+                      title={`Volume de ${tile.isScreen ? `${name} (Tela)` : name}: ${participantVol}%`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <Volume2 size={13} />
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        value={participantVol}
+                        onChange={(e) =>
+                          onUpdateParticipantVolume(
+                            volumeKey,
+                            Number(e.target.value)
+                          )
+                        }
+                      />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+          {remoteAudioTracks.map(({ track, volumeKey }) => {
+            const participantVol = audioSettings.participantVolumes[volumeKey] ?? 100;
+            const effectiveVolume = audioEnabled
+              ? (audioSettings.speakerVolume / 100) * (participantVol / 100)
+              : 0;
+            return (
+              <AudioSink
+                key={track.sid}
+                track={track}
+                outputDeviceId={audioSettings.outputDeviceId}
+                volume={effectiveVolume}
+              />
+            );
+          })}
+        </>
+      )}
+
+      <div className="voice-controls">
+        <button
+          className={`ctrl-btn ${!micEnabled ? 'danger' : ''}`}
+          onClick={toggleMic}
+          disabled={status !== 'connected'}
+        >
+          {micEnabled ? <Mic size={18} /> : <MicOff size={18} />}
+          <span>{micEnabled ? 'Mutar' : 'Desmutar'}</span>
+        </button>
+
+        <button
+          className={`ctrl-btn ${!audioEnabled ? 'danger' : ''}`}
+          onClick={toggleAudio}
+          disabled={status !== 'connected'}
+          title="Mutar/Desmutar áudio recebido"
+        >
+          {audioEnabled ? <Volume2 size={18} /> : <VolumeX size={18} />}
+          <span>{audioEnabled ? 'Áudio' : 'Áudio Mudo'}</span>
+        </button>
+
+        <button
+          className={`ctrl-btn ${rnnoiseEnabled ? 'noise-on' : ''}`}
+          onClick={toggleRnnoise}
+          disabled={status !== 'connected'}
+          title="Supressão de ruído por IA local (RNNoise)"
+        >
+          <ShieldCheck size={18} />
+          <span>{rnnoiseEnabled ? 'Supressão ON' : 'Supressão OFF'}</span>
+        </button>
+
+        <button
+          className={`ctrl-btn ${camEnabled ? 'active' : ''}`}
+          onClick={toggleCamera}
+          disabled={status !== 'connected'}
+        >
+          {camEnabled ? <Video size={18} /> : <VideoOff size={18} />}
+          <span>Câmera</span>
+        </button>
+
+        <button
+          className={`ctrl-btn ${screenEnabled ? 'active' : ''}`}
+          onClick={toggleScreenShare}
+          disabled={status !== 'connected'}
+        >
+          {screenEnabled ? <MonitorOff size={18} /> : <Monitor size={18} />}
+          <span>{screenEnabled ? 'Parar Tela' : 'Transmitir Tela'}</span>
+        </button>
+
+        <button className="ctrl-btn danger" onClick={handleDisconnect}>
+          <PhoneOff size={18} />
+          <span>Sair</span>
+        </button>
+      </div>
+    </div>
+  );
+});

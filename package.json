@@ -1,0 +1,17 @@
+{
+  "name": "pasto",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Aplicativo leve estilo Discord self-hosted para Windows com SFU e supressão de ruído",
+  "scripts": {
+    "install:all": "npm --prefix server install && npm --prefix client install",
+    "dev:server": "npm --prefix server run dev",
+    "dev:client": "npm --prefix client run dev",
+    "build:client": "npm --prefix client run build",
+    "build:server": "npm --prefix server run build",
+    "build": "npm run build:client && npm run build:server",
+    "start:server": "npm --prefix server run start",
+    "tauri:dev": "npm --prefix client run tauri dev",
+    "tauri:build": "npm --prefix client run tauri build"
+  }
+}
