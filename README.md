@@ -1,13 +1,22 @@
 # Pasto
 
-Aplicativo estilo Discord **self-hosted para Windows**, focado em **baixo consumo de memória e CPU**, com **salas de texto**, **salas de áudio/vídeo com streaming de tela**, **SFU local (LiveKit)**, **HTTPS automático** e **supressão de ruído por IA local (RNNoise WASM)**.
+Aplicativo estilo Discord **self-hosted para Windows**, focado em **baixo consumo de memória e CPU**, com **salas de texto**, **salas de áudio/vídeo com streaming de tela**, **SFU local (LiveKit)**, **HTTPS automático**, **supressão de ruído por IA local (RNNoise WASM)** e **sincronização distribuída de histórico entre amigos**.
 
-## Arquitetura
+## Arquitetura e Funcionalidades
 
 - **Backend (`server/`)**: Node.js 24+ com TypeScript, `node:sqlite` nativo (sem compilação C++), WebSocket (`/ws`) para chat em tempo real e presença de voz, HTTPS automático com certificado autoassinado (`server/certs/`) e proxy `/livekit` para o SFU.
 - **SFU (`server/bin/livekit-server.exe`)**: Binário único em Go (~30 MB de RAM), suporta múltiplos usuários com câmera e compartilhamento de tela simultâneos.
 - **Frontend (`client/`)**: React + Vite + TypeScript + `livekit-client` + `@sapphi-red/web-noise-suppressor` (RNNoise WASM via AudioWorklet 48 kHz).
-- **Desktop Nativo (`client/src-tauri/`)**: Wrapper Tauri v2 usando WebView2 nativo do Windows.
+- **Desktop Nativo (`client/src-tauri/`)**: Wrapper Tauri v2 usando WebView2 nativo do Windows, capaz de iniciar e encerrar automaticamente `scripts/start-local.ps1` quando o usuário escolhe ser o Host.
+- **Host Rotativo sem Conflitos**:
+  - Tela inicial separada em duas abas (**Conectar ao Host** e **Ser o Host**) usando o mesmo login/cadastro, com opção **"Salvar credenciais"** armazenada apenas localmente.
+  - Validação automática contra hosts conhecidos do grupo (`/api/host/status`) antes de iniciar como Host, bloqueando duplicidade e exibindo o IP correto do host ativo para conexão em um clique.
+  - Botão **"Conectado em `<ip>`"** próximo à foto de perfil para copiar rapidamente o IP de conexão (exibindo o próprio IP de rede/VPN para o Host).
+- **Cópia Sincronizada e Fotos de Perfil**:
+  - Réplica local em IndexedDB sincronizada via `/api/sync/snapshot`, `/api/sync/import` e `/api/sync/bootstrap`, mantendo usuários (com mesmo login entre hosts), avatares, servidores, membros, canais (incluindo exclusões) e mensagens consistentes entre todos do grupo.
+  - Upload e edição de foto de perfil (`128x128`) e nome de exibição na aba **Perfil** das Configurações, propagados em tempo real.
+- **Chamada de Voz Persistente**:
+  - Alternar para salas de texto para ler ou enviar mensagens mantém a conexão com a sala de áudio/vídeo ativa; a desconexão só ocorre pelo botão de desconectar ou ao trocar para outra sala de áudio.
 
 ## Permissões e Perfis
 
@@ -57,8 +66,15 @@ npm.cmd run tauri:build
 
 ---
 
-## 2. Execução do Serviço na Máquina do Host
+## 2. Execução na Máquina do Host
 
+### Pelo App Desktop (`.exe` Tauri — autossuficiente)
+1. Abra o aplicativo **Pasto**.
+2. Na tela inicial, selecione a aba **Ser o Host**.
+3. O aplicativo validará se outro amigo do grupo já está hospedando. Caso não haja conflito, ao entrar, ele iniciará `scripts/start-local.ps1` automaticamente em segundo plano, restaurará sua cópia local sincronizada (se existir) e assumirá como Host (encerrando os processos locais ao sair ou fechar o app).
+4. Após o login, clique no botão **"Conectado em `<ip>`"** próximo à sua foto de perfil para copiar e enviar seu IP aos amigos.
+
+### Manualmente (Terminal / Navegador)
 1. Certifique-se de que o projeto foi compilado (`npm.cmd run build`).
 2. Inicie o LiveKit SFU e o servidor HTTPS juntos:
    ```powershell
@@ -68,10 +84,12 @@ npm.cmd run tauri:build
    - `https://localhost:8443` (acesso local)
    - `https://192.168.x.x:8443` (rede local)
    - `https://26.x.x.x:8443` (VPN, como Radmin VPN / Tailscale / ZeroTier)
-4. **Libere as portas no Firewall do Windows** (entrada):
-   - `8443/TCP`: HTTPS, API, chat de texto e sinalização do LiveKit
-   - `7881/TCP` e `50000-50100/UDP`: tráfego de mídia WebRTC (áudio, vídeo e tela)
-5. Se os amigos não estiverem na mesma rede local ou VPN, configure *Port Forwarding* das portas acima no roteador para o IP local da sua máquina.
+
+### Firewall e Rede
+- **Libere as portas no Firewall do Windows** (entrada):
+  - `8443/TCP`: HTTPS, API, chat de texto e sinalização do LiveKit
+  - `7881/TCP` e `50000-50100/UDP`: tráfego de mídia WebRTC (áudio, vídeo e tela)
+- Se os amigos não estiverem na mesma rede local ou VPN, configure *Port Forwarding* das portas acima no roteador para o IP local da sua máquina.
 
 ---
 
@@ -80,10 +98,10 @@ npm.cmd run tauri:build
 ### Pelo Navegador (sem instalar nada)
 1. Acesse o endereço HTTPS informado pelo host (ex: `https://26.x.x.x:8443`).
 2. Na primeira vez, o navegador exibirá um aviso de **certificado autoassinado** ("Sua conexão não é particular"): clique em **Avançado** -> **Ir para o site**. Isso é necessário para liberar microfone, câmera e compartilhamento de tela.
-3. Crie sua conta ou faça login.
+3. Na aba **Conectar ao Host**, crie sua conta ou faça login (você pode marcar **Salvar credenciais** para preencher automaticamente nas próximas aberturas).
 4. Clique no ícone de **bússola** na barra lateral esquerda para entrar em um servidor usando o **código de convite** fornecido pelo Dono.
 
 ### Pelo App Desktop (`.exe` Tauri)
-1. Abra o aplicativo **Pasto**.
-2. Na tela de login, informe o **Endereço do Servidor** passado pelo host (ex: `https://26.x.x.x:8443`).
-3. Crie sua conta ou faça login e entre no servidor usando o código de convite.
+1. Abra o aplicativo **Pasto** na aba **Conectar ao Host**.
+2. Informe o **Endereço do Host** (ou selecione um host ativo detectado na lista de hosts salvos do grupo, que já exibe o usuário host e o IP correto).
+3. Entre com sua conta (ou cadastre-se) e use o código de convite se ainda não estiver no servidor.

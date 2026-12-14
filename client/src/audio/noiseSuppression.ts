@@ -93,6 +93,9 @@ export async function captureMicrophoneWithNoiseSuppression(
           maxChannels: 1,
           wasmBinary,
         });
+        // Force mono downmix before RNNoise so stereo mics don't leave the right channel silent
+        rnnoiseNode.channelCount = 1;
+        rnnoiseNode.channelCountMode = 'explicit';
         source.connect(rnnoiseNode);
         rnnoiseNode.connect(gainNode);
         rnnoiseActive = true;

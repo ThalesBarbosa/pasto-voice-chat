@@ -1,17 +1,102 @@
 import express from 'express';
 import { AccessToken } from 'livekit-server-sdk';
 import { hashPassword, requireAuth, signToken, verifyPassword, type AuthedRequest } from './auth.js';
-import { CONFIG } from './config.js';
-import type { ChannelType, PastoStore } from './db.js';
+import { CONFIG, getLocalIPv4Addresses } from './config.js';
+import type { ChannelType, PastoStore, SyncSnapshot, UserRow } from './db.js';
 import type { RealtimeHub } from './ws.js';
+
+function toPublicUser(user: UserRow) {
+  return {
+    id: user.id,
+    username: user.username,
+    displayName: user.display_name,
+    avatar: user.avatar ?? null,
+  };
+}
 
 export function createApiRouter(store: PastoStore, hub: RealtimeHub): express.Router {
   const router = express.Router();
-  router.use(express.json({ limit: '1mb' }));
+  router.use(express.json({ limit: '5mb' }));
 
-  // --- Health ---
+  // --- Health & Host Status ---
   router.get('/health', (_req, res) => {
     res.json({ ok: true, service: 'pasto' });
+  });
+
+  router.get('/host/status', (_req, res) => {
+    const state = store.getHostState();
+    const counts = store.getCounts();
+    const addresses = getLocalIPv4Addresses().map((ip) => `https://${ip}:${CONFIG.port}`);
+    res.json({
+      ok: true,
+      service: 'pasto',
+      instanceId: state.instance_id,
+      syncSeq: state.sync_seq,
+      counts,
+      addresses,
+      knownHosts: store.listKnownHosts().map((h) => h.url),
+      activeHost: state.active_host_user_id
+        ? {
+            userId: state.active_host_user_id,
+            username: state.active_host_username,
+            displayName: state.active_host_display_name,
+            hostUrl: state.host_url,
+            startedAt: state.started_at,
+          }
+        : null,
+    });
+  });
+
+  router.post('/host/claim', requireAuth, (req: AuthedRequest, res) => {
+    const user = store.findUserById(req.auth!.userId);
+    if (!user) {
+      res.status(404).json({ error: 'Usuário não encontrado.' });
+      return;
+    }
+
+    const { hostUrl, knownHostUrls } = req.body as {
+      hostUrl?: string;
+      knownHostUrls?: string[];
+    };
+
+    const current = store.getHostState();
+    if (current.active_host_user_id && current.active_host_user_id !== user.id) {
+      res.status(409).json({
+        error: `Já existe um host ativo nesta instância: ${current.active_host_display_name ?? current.active_host_username}.`,
+        activeHost: {
+          userId: current.active_host_user_id,
+          username: current.active_host_username,
+          displayName: current.active_host_display_name,
+        },
+      });
+      return;
+    }
+
+    if (hostUrl) {
+      store.upsertKnownHost(hostUrl, user.display_name);
+    }
+    for (const url of knownHostUrls ?? []) {
+      store.upsertKnownHost(url);
+    }
+
+    const updated = store.claimHost(user, hostUrl?.trim() || null);
+    hub.broadcastAll({
+      type: 'host:updated',
+      activeHost: {
+        userId: updated.active_host_user_id,
+        username: updated.active_host_username,
+        displayName: updated.active_host_display_name,
+        hostUrl: updated.host_url,
+        startedAt: updated.started_at,
+      },
+    });
+    res.json({ ok: true, instanceId: updated.instance_id, hostState: updated });
+  });
+
+  router.post('/host/release', requireAuth, (req: AuthedRequest, res) => {
+    const updated = store.releaseHost(req.auth!.userId);
+    hub.broadcastAll({ type: 'host:updated', activeHost: null });
+    res.json({ ok: true, instanceId: updated.instance_id });
   });
 
   // --- Auth ---
@@ -42,7 +127,7 @@ export function createApiRouter(store: PastoStore, hub: RealtimeHub): express.Ro
     const token = signToken(user.id, user.username);
     res.status(201).json({
       token,
-      user: { id: user.id, username: user.username, displayName: user.display_name },
+      user: toPublicUser(user),
     });
   });
 
@@ -58,7 +143,7 @@ export function createApiRouter(store: PastoStore, hub: RealtimeHub): express.Ro
     const token = signToken(user.id, user.username);
     res.json({
       token,
-      user: { id: user.id, username: user.username, displayName: user.display_name },
+      user: toPublicUser(user),
     });
   });
 
@@ -68,7 +153,100 @@ export function createApiRouter(store: PastoStore, hub: RealtimeHub): express.Ro
       res.status(404).json({ error: 'Usuário não encontrado.' });
       return;
     }
-    res.json({ user: { id: user.id, username: user.username, displayName: user.display_name } });
+    res.json({ user: toPublicUser(user) });
+  });
+
+  router.patch('/auth/profile', requireAuth, (req: AuthedRequest, res) => {
+    const { displayName, avatar } = req.body as {
+      displayName?: string;
+      avatar?: string | null;
+    };
+
+    const updates: { displayName?: string; avatar?: string | null } = {};
+    if (displayName !== undefined) {
+      const clean = displayName.trim().slice(0, 32);
+      if (clean.length < 1) {
+        res.status(400).json({ error: 'Nome de exibição não pode ficar vazio.' });
+        return;
+      }
+      updates.displayName = clean;
+    }
+
+    if (avatar !== undefined) {
+      if (avatar !== null) {
+        if (typeof avatar !== 'string' || !avatar.startsWith('data:image/')) {
+          res.status(400).json({ error: 'Avatar deve ser uma imagem válida.' });
+          return;
+        }
+        if (avatar.length > 300_000) {
+          res.status(400).json({ error: 'Imagem de perfil muito grande (máx ~200 KB).' });
+          return;
+        }
+      }
+      updates.avatar = avatar;
+    }
+
+    const updated = store.updateUserProfile(req.auth!.userId, updates);
+    if (!updated) {
+      res.status(404).json({ error: 'Usuário não encontrado.' });
+      return;
+    }
+
+    hub.refreshUser(updated.id, updated.display_name, updated.avatar);
+    hub.broadcastVoicePresence();
+    hub.broadcastAll({ type: 'user:updated', user: toPublicUser(updated) });
+    res.json({ user: toPublicUser(updated) });
+  });
+
+  // --- Historical State Sync ---
+  router.get('/sync/snapshot', requireAuth, (_req: AuthedRequest, res) => {
+    res.json({ snapshot: store.exportSnapshot() });
+  });
+
+  router.post('/sync/import', requireAuth, (req: AuthedRequest, res) => {
+    const { snapshot } = req.body as { snapshot?: Partial<SyncSnapshot> };
+    if (!snapshot || typeof snapshot !== 'object') {
+      res.status(400).json({ error: 'Snapshot inválido.' });
+      return;
+    }
+
+    const imported = store.importSnapshot(snapshot);
+    const total = imported.users + imported.servers + imported.members + imported.channels + imported.messages;
+    if (total > 0) {
+      hub.broadcastAll({ type: 'sync:updated', imported });
+    }
+    res.json({ ok: true, imported, snapshot: store.exportSnapshot() });
+  });
+
+  /**
+   * Used when becoming Host on a fresh or outdated local database:
+   * verifies the user's credentials against either the local DB or the incoming snapshot
+   * before merging the group's historical replica.
+   */
+  router.post('/sync/bootstrap', (req, res) => {
+    const { username, password, snapshot } = req.body as {
+      username?: string;
+      password?: string;
+      snapshot?: Partial<SyncSnapshot>;
+    };
+
+    const cleanUser = username?.trim().toLowerCase() ?? '';
+    if (!cleanUser || !password || !snapshot || !Array.isArray(snapshot.users)) {
+      res.status(400).json({ error: 'Credenciais e snapshot são obrigatórios.' });
+      return;
+    }
+
+    const localUser = store.findUserByUsername(cleanUser);
+    const snapshotUser = snapshot.users.find((u) => u.username?.toLowerCase() === cleanUser);
+    const candidate = localUser ?? snapshotUser;
+
+    if (!candidate || !verifyPassword(password, candidate.password_hash)) {
+      res.status(401).json({ error: 'Usuário ou senha inválidos para restaurar a cópia local.' });
+      return;
+    }
+
+    const imported = store.importSnapshot(snapshot);
+    res.json({ ok: true, imported });
   });
 
   // --- Servers ---

@@ -7,6 +7,7 @@ export interface AuthedSocket extends WebSocket {
   userId?: string;
   username?: string;
   displayName?: string;
+  avatar?: string | null;
   voiceChannelId?: string | null;
 }
 
@@ -36,6 +37,7 @@ export class RealtimeHub {
       ws.userId = user.id;
       ws.username = user.username;
       ws.displayName = user.display_name;
+      ws.avatar = user.avatar;
       ws.voiceChannelId = null;
       this.clients.add(ws);
 
@@ -64,8 +66,8 @@ export class RealtimeHub {
     });
   }
 
-  getVoicePresenceSnapshot(): Record<string, Array<{ userId: string; displayName: string }>> {
-    const rooms: Record<string, Array<{ userId: string; displayName: string }>> = {};
+  getVoicePresenceSnapshot(): Record<string, Array<{ userId: string; displayName: string; avatar: string | null }>> {
+    const rooms: Record<string, Array<{ userId: string; displayName: string; avatar: string | null }>> = {};
     for (const client of this.clients) {
       if (client.readyState === WebSocket.OPEN && client.voiceChannelId && client.userId) {
         if (!rooms[client.voiceChannelId]) rooms[client.voiceChannelId] = [];
@@ -73,11 +75,30 @@ export class RealtimeHub {
           rooms[client.voiceChannelId].push({
             userId: client.userId,
             displayName: client.displayName ?? client.username ?? 'Usuário',
+            avatar: client.avatar ?? null,
           });
         }
       }
     }
     return rooms;
+  }
+
+  refreshUser(userId: string, displayName: string, avatar: string | null): void {
+    for (const client of this.clients) {
+      if (client.userId === userId) {
+        client.displayName = displayName;
+        client.avatar = avatar;
+      }
+    }
+  }
+
+  broadcastAll(event: Record<string, unknown>): void {
+    const payload = JSON.stringify(event);
+    for (const client of this.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(payload);
+      }
+    }
   }
 
   broadcastVoicePresence(): void {

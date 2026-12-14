@@ -1,4 +1,13 @@
-import type { Channel, ChannelType, ChatMessage, Member, Server, User } from './types';
+import type {
+  Channel,
+  ChannelType,
+  ChatMessage,
+  HostStatusResponse,
+  Member,
+  Server,
+  SyncSnapshot,
+  User,
+} from './types';
 
 const SERVER_URL_KEY = 'pasto_server_url';
 const TOKEN_KEY = 'pasto_auth_token';
@@ -82,6 +91,41 @@ export const api = {
   },
   me() {
     return request<{ user: User }>('/auth/me');
+  },
+  updateProfile(data: { displayName?: string; avatar?: string | null }) {
+    return request<{ user: User }>('/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    });
+  },
+  getHostStatus() {
+    return request<HostStatusResponse>('/host/status');
+  },
+  claimHost(hostUrl?: string, knownHostUrls?: string[]) {
+    return request<{ ok: boolean; instanceId: string }>('/host/claim', {
+      method: 'POST',
+      body: JSON.stringify({ hostUrl, knownHostUrls }),
+    });
+  },
+  releaseHost() {
+    return request<{ ok: boolean }>('/host/release', {
+      method: 'POST',
+    });
+  },
+  getSyncSnapshot() {
+    return request<{ snapshot: SyncSnapshot }>('/sync/snapshot');
+  },
+  importSyncSnapshot(snapshot: SyncSnapshot) {
+    return request<{ ok: boolean; snapshot: SyncSnapshot }>('/sync/import', {
+      method: 'POST',
+      body: JSON.stringify({ snapshot }),
+    });
+  },
+  bootstrapSync(username: string, password: string, snapshot: SyncSnapshot) {
+    return request<{ ok: boolean }>('/sync/bootstrap', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, snapshot }),
+    });
   },
   listServers() {
     return request<{ servers: Server[] }>('/servers');

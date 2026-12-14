@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Hash, Send } from 'lucide-react';
 import { api } from '../api';
 import type { Channel, ChatMessage } from '../types';
+import { UserAvatar } from './UserAvatar';
 
 interface Props {
   channel: Channel;
@@ -48,22 +49,25 @@ export function TextChat({ channel, messages, onMessageCreated }: Props) {
           </p>
         )}
         {messages.map((msg) => (
-          <div key={msg.id} className="chat-msg">
-            <div className="chat-msg-header">
-              <span className="chat-author">{msg.display_name}</span>
-              {msg.role !== 'member' && (
-                <span className={`role-badge ${msg.role}`}>
-                  {msg.role === 'owner' ? 'Dono' : 'Admin'}
+          <div key={msg.id} className="chat-msg chat-msg-row">
+            <UserAvatar displayName={msg.display_name} avatar={msg.avatar} size={34} />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="chat-msg-header">
+                <span className="chat-author">{msg.display_name}</span>
+                {msg.role !== 'member' && (
+                  <span className={`role-badge ${msg.role}`}>
+                    {msg.role === 'owner' ? 'Dono' : 'Admin'}
+                  </span>
+                )}
+                <span className="chat-time">
+                  {new Date(msg.created_at).toLocaleTimeString('pt-BR', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
                 </span>
-              )}
-              <span className="chat-time">
-                {new Date(msg.created_at).toLocaleTimeString('pt-BR', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </span>
+              </div>
+              <div className="chat-body">{msg.content}</div>
             </div>
-            <div className="chat-body">{msg.content}</div>
           </div>
         ))}
         <div ref={bottomRef} />

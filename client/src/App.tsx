@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { api, getStoredToken, getWsUrl, setStoredToken } from './api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, getDefaultServerUrl, getStoredToken, getWsUrl, setStoredToken } from './api';
 import { AuthScreen } from './components/AuthScreen';
 import { ChannelSidebar } from './components/ChannelSidebar';
 import {
@@ -18,6 +18,13 @@ import {
   saveUserAudioSettings,
   type UserAudioSettings,
 } from './audio/audioSettings';
+import {
+  getStoredIsHost,
+  isLoopbackUrl,
+  saveReplicaSnapshot,
+  setStoredIsHost,
+} from './sync/replicaStore';
+import { stopLocalHostProcess } from './sync/tauriHost';
 import type {
   Channel,
   ChannelType,
@@ -30,6 +37,9 @@ import type {
 export function App() {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(getStoredToken());
+  const [isHost, setIsHost] = useState<boolean>(getStoredIsHost());
+  const [connectedHostAddress, setConnectedHostAddress] = useState<string>('');
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(Boolean(getStoredToken()));
 
   const [servers, setServers] = useState<Server[]>([]);
@@ -56,8 +66,29 @@ export function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const activeChannelIdRef = useRef<string | null>(null);
   const activeServerIdRef = useRef<string | null>(null);
+  const syncTimerRef = useRef<number | null>(null);
   activeChannelIdRef.current = activeChannelId;
   activeServerIdRef.current = activeServerId;
+
+  const syncReplicaNow = useCallback(async () => {
+    try {
+      const res = await api.getSyncSnapshot();
+      await saveReplicaSnapshot(res.snapshot);
+      setLastSyncedAt(Date.now());
+    } catch {
+      // Ignore transient sync failures
+    }
+  }, []);
+
+  const scheduleReplicaSync = useCallback(() => {
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+    }
+    syncTimerRef.current = window.setTimeout(() => {
+      syncTimerRef.current = null;
+      syncReplicaNow();
+    }, 1500);
+  }, [syncReplicaNow]);
 
   useEffect(() => {
     if (!token) {
@@ -91,10 +122,33 @@ export function App() {
     }
   };
 
+  const refreshHostAddress = useCallback(async () => {
+    const configured = getDefaultServerUrl();
+    try {
+      const status = await api.getHostStatus();
+      const nonLoopbackConfigured = configured && !isLoopbackUrl(configured) ? configured : '';
+      const hostShareUrl =
+        (status.activeHost?.hostUrl && !isLoopbackUrl(status.activeHost.hostUrl)
+          ? status.activeHost.hostUrl
+          : '') ||
+        status.addresses[0] ||
+        '';
+      if (isHost) {
+        setConnectedHostAddress(hostShareUrl || configured || window.location.origin);
+      } else {
+        setConnectedHostAddress(nonLoopbackConfigured || hostShareUrl || configured || window.location.origin);
+      }
+    } catch {
+      setConnectedHostAddress(configured || window.location.origin);
+    }
+  }, [isHost]);
+
   useEffect(() => {
     if (!user || !token) return;
     setAudioSettings(loadUserAudioSettings(user.id));
     loadServers();
+    syncReplicaNow();
+    refreshHostAddress();
 
     const ws = new WebSocket(getWsUrl(token));
     wsRef.current = ws;
@@ -105,6 +159,7 @@ export function App() {
           type: string;
           serverId?: string;
           message?: ChatMessage;
+          user?: User;
           rooms?: Record<string, VoiceParticipantSummary[]>;
         };
         if (data.type === 'voice:presence' && data.rooms) {
@@ -115,10 +170,30 @@ export function App() {
               prev.some((m) => m.id === data.message!.id) ? prev : [...prev, data.message!]
             );
           }
+          scheduleReplicaSync();
         } else if (data.type === 'server:channels_updated' && data.serverId === activeServerIdRef.current) {
           loadChannels(data.serverId);
+          scheduleReplicaSync();
         } else if (data.type === 'server:members_updated') {
           loadServers();
+          scheduleReplicaSync();
+        } else if (data.type === 'user:updated' && data.user) {
+          const updatedUser = data.user;
+          setUser((prev) => (prev && prev.id === updatedUser.id ? updatedUser : prev));
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.user_id === updatedUser.id
+                ? { ...m, display_name: updatedUser.displayName, avatar: updatedUser.avatar ?? null }
+                : m
+            )
+          );
+          scheduleReplicaSync();
+        } else if (data.type === 'sync:updated') {
+          loadServers();
+          if (activeServerIdRef.current) loadChannels(activeServerIdRef.current);
+          scheduleReplicaSync();
+        } else if (data.type === 'host:updated') {
+          refreshHostAddress();
         }
       } catch {
         // Ignore malformed messages
@@ -126,10 +201,14 @@ export function App() {
     };
 
     return () => {
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
       ws.close();
       wsRef.current = null;
     };
-  }, [user, token]);
+  }, [user?.id, token, scheduleReplicaSync, syncReplicaNow, refreshHostAddress]);
 
   useEffect(() => {
     if (!activeServerId) {
@@ -180,6 +259,12 @@ export function App() {
   }
 
   function handleLogout() {
+    if (isHost) {
+      api.releaseHost().catch(() => {});
+      stopLocalHostProcess().catch(() => {});
+      setStoredIsHost(false);
+      setIsHost(false);
+    }
     setStoredToken(null);
     setToken(null);
     setUser(null);
@@ -199,22 +284,23 @@ export function App() {
   if (!user) {
     return (
       <AuthScreen
-        onAuth={(u, t) => {
+        onAuth={(u, t, hostFlag) => {
           setUser(u);
           setToken(t);
+          setIsHost(hostFlag);
         }}
       />
     );
   }
 
-  // Determine what to show in main: voice room stays mounted as long as connectedVoiceId is set
+  // Determine what to show in main: voice room stays mounted in a single stable slot as long as connectedVoiceId is set
   const connectedVoiceChannel = connectedVoiceId
     ? channels.find((c) => c.id === connectedVoiceId) ?? null
     : null;
-  const showVoiceRoom = !!connectedVoiceChannel;
   const showTextChat = activeChannel?.type === 'text';
-  // Show voice room when active channel is a voice channel OR we have a persistent connection
   const activeIsVoice = activeChannel?.type === 'voice';
+  const voiceRoomChannel = activeIsVoice ? activeChannel : connectedVoiceChannel;
+  const showVoicePanel = Boolean(voiceRoomChannel) && !showTextChat;
 
   return (
     <div className="app-layout">
@@ -236,6 +322,9 @@ export function App() {
         connectedVoiceId={connectedVoiceId}
         voicePresence={voicePresence}
         user={user}
+        isHost={isHost}
+        connectedHostAddress={connectedHostAddress}
+        lastSyncedAt={lastSyncedAt}
         voiceMicEnabled={voiceMicEnabled}
         voiceAudioEnabled={voiceAudioEnabled}
         voiceScreenEnabled={voiceScreenEnabled}
@@ -256,77 +345,56 @@ export function App() {
       />
 
       <main className="main-content">
-        {!activeChannel && !showVoiceRoom ? (
+        {!activeChannel && !voiceRoomChannel && (
           <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)' }}>
             Selecione ou crie uma sala para começar.
           </div>
-        ) : showTextChat ? (
-          <>
-            <TextChat
-              channel={activeChannel!}
-              messages={messages}
-              onMessageCreated={(msg) =>
-                setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
-              }
-            />
-            {/* Keep voice room mounted but hidden when viewing text chat */}
-            {connectedVoiceChannel && (
-              <div style={{ display: 'none' }}>
-                <VoiceRoom
-                  ref={voiceRoomRef}
-                  channel={connectedVoiceChannel}
-                  audioSettings={audioSettings}
-                  onUpdateParticipantVolume={(identity, volume) => {
-                    const next: UserAudioSettings = {
-                      ...audioSettings,
-                      participantVolumes: {
-                        ...audioSettings.participantVolumes,
-                        [identity]: volume,
-                      },
-                    };
-                    setAudioSettings(next);
-                    saveUserAudioSettings(user.id, next);
-                  }}
-                  onConnectionChange={notifyVoiceState}
-                  onDisconnected={() => {
-                    const fallbackText = channels.find((c) => c.type === 'text');
-                    setActiveChannelId(fallbackText?.id ?? null);
-                  }}
-                  onMicChange={setVoiceMicEnabled}
-                  onAudioChange={setVoiceAudioEnabled}
-                  onScreenChange={setVoiceScreenEnabled}
-                />
-              </div>
-            )}
-          </>
-        ) : activeIsVoice || showVoiceRoom ? (
-          <VoiceRoom
-            ref={voiceRoomRef}
-            channel={(activeIsVoice ? activeChannel! : connectedVoiceChannel!)}
-            audioSettings={audioSettings}
-            onUpdateParticipantVolume={(identity, volume) => {
-              const next: UserAudioSettings = {
-                ...audioSettings,
-                participantVolumes: {
-                  ...audioSettings.participantVolumes,
-                  [identity]: volume,
-                },
-              };
-              setAudioSettings(next);
-              saveUserAudioSettings(user.id, next);
-            }}
-            onConnectionChange={notifyVoiceState}
-            onDisconnected={() => {
-              const fallbackText = channels.find((c) => c.type === 'text');
-              setActiveChannelId(fallbackText?.id ?? null);
-            }}
-            onMicChange={setVoiceMicEnabled}
-            onAudioChange={setVoiceAudioEnabled}
-            onScreenChange={setVoiceScreenEnabled}
+        )}
+
+        {showTextChat && activeChannel && (
+          <TextChat
+            channel={activeChannel}
+            messages={messages}
+            onMessageCreated={(msg) =>
+              setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]))
+            }
           />
-        ) : (
-          <div style={{ flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)' }}>
-            Selecione ou crie uma sala para começar.
+        )}
+
+        {/* Single stable slot for VoiceRoom so switching to text chat never unmounts/disconnects it */}
+        {voiceRoomChannel && (
+          <div
+            style={{
+              display: showVoicePanel ? 'flex' : 'none',
+              flex: 1,
+              flexDirection: 'column',
+              minHeight: 0,
+            }}
+          >
+            <VoiceRoom
+              ref={voiceRoomRef}
+              channel={voiceRoomChannel}
+              audioSettings={audioSettings}
+              onUpdateParticipantVolume={(identity, volume) => {
+                const next: UserAudioSettings = {
+                  ...audioSettings,
+                  participantVolumes: {
+                    ...audioSettings.participantVolumes,
+                    [identity]: volume,
+                  },
+                };
+                setAudioSettings(next);
+                saveUserAudioSettings(user.id, next);
+              }}
+              onConnectionChange={notifyVoiceState}
+              onDisconnected={() => {
+                const fallbackText = channels.find((c) => c.type === 'text');
+                setActiveChannelId(fallbackText?.id ?? null);
+              }}
+              onMicChange={setVoiceMicEnabled}
+              onAudioChange={setVoiceAudioEnabled}
+              onScreenChange={setVoiceScreenEnabled}
+            />
           </div>
         )}
       </main>
@@ -371,6 +439,7 @@ export function App() {
         <SettingsModal
           user={user}
           settings={audioSettings}
+          onUserUpdated={(updated) => setUser(updated)}
           onChange={(next) => {
             setAudioSettings(next);
             saveUserAudioSettings(user.id, next);

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Copy, Shield, X } from 'lucide-react';
 import { api } from '../api';
 import type { Channel, ChannelType, Member, Server } from '../types';
+import { UserAvatar } from './UserAvatar';
 
 export function CreateServerModal({
   onClose,
@@ -231,13 +232,16 @@ export function MembersModal({
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8, maxHeight: 300, overflowY: 'auto' }}>
           {members.map((m) => (
             <div key={m.user_id} className="member-row">
-              <div>
-                <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-bright)' }}>
-                  {m.display_name}{' '}
-                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>@{m.username}</span>
-                </div>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  {m.role === 'owner' ? 'Dono do Servidor' : m.role === 'admin' ? 'Administrador' : 'Membro'}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <UserAvatar displayName={m.display_name} avatar={m.avatar} size={32} />
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-bright)' }}>
+                    {m.display_name}{' '}
+                    <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>@{m.username}</span>
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    {m.role === 'owner' ? 'Dono do Servidor' : m.role === 'admin' ? 'Administrador' : 'Membro'}
+                  </div>
                 </div>
               </div>
 

@@ -53,3 +53,58 @@ test('server roles, default member profile, channels, and messages', () => {
   assert.equal(store.createMessage(voiceChan.id, friend.id, 'Não deveria'), undefined);
   assert.equal(store.listMessages(textChan.id).length, 1);
 });
+
+test('profile avatars, channel tombstones, host claim/release, and snapshot sync', () => {
+  const hostA = new PastoStore(':memory:');
+  const owner = hostA.createUser('thales', 'Thales', hashPassword('minhasenha'));
+  const friend = hostA.createUser('lucas', 'Lucas', hashPassword('outrasenha'));
+
+  const updated = hostA.updateUserProfile(owner.id, {
+    displayName: 'Thales O.',
+    avatar: 'data:image/webp;base64,AAAA',
+  });
+  assert.equal(updated?.display_name, 'Thales O.');
+  assert.equal(updated?.avatar, 'data:image/webp;base64,AAAA');
+
+  const srv = hostA.createServer('Grupo', owner.id);
+  hostA.joinServerAsMember(srv.id, friend.id);
+  const chans = hostA.listServerChannels(srv.id);
+  const textChan = chans.find((c) => c.type === 'text')!;
+  const extraChan = hostA.createChannel(srv.id, 'temp', 'text');
+  hostA.createMessage(textChan.id, friend.id, 'Fala galera!');
+  hostA.upsertKnownHost('https://26.1.2.3:8443', 'Thales');
+
+  // Host claim & release
+  const claimed = hostA.claimHost(owner, 'https://26.1.2.3:8443');
+  assert.equal(claimed.active_host_user_id, owner.id);
+  assert.equal(claimed.active_host_username, 'thales');
+  const released = hostA.releaseHost(owner.id);
+  assert.equal(released.active_host_user_id, null);
+
+  // Sync snapshot from Host A to Host B (fresh instance)
+  const snapshot1 = hostA.exportSnapshot();
+  const hostB = new PastoStore(':memory:');
+  const imp1 = hostB.importSnapshot(snapshot1);
+  assert.equal(imp1.users, 2);
+  assert.equal(imp1.servers, 1);
+  assert.equal(imp1.messages, 1);
+
+  // Friend can log in on Host B with exact same password hash & has avatar + messages
+  const syncedOwner = hostB.findUserByUsername('thales');
+  assert.ok(syncedOwner);
+  assert.equal(verifyPassword('minhasenha', syncedOwner.password_hash), true);
+  assert.equal(syncedOwner.avatar, 'data:image/webp;base64,AAAA');
+  assert.equal(hostB.listMessages(textChan.id).length, 1);
+  assert.equal(hostB.listKnownHosts()[0]?.url, 'https://26.1.2.3:8443');
+
+  // Re-importing identical snapshot is idempotent
+  const impAgain = hostB.importSnapshot(snapshot1);
+  assert.equal(impAgain.users + impAgain.servers + impAgain.channels + impAgain.messages, 0);
+
+  // Channel deletion tombstone propagates
+  assert.equal(hostA.deleteChannel(extraChan.id), true);
+  const snapshot2 = hostA.exportSnapshot();
+  hostB.importSnapshot(snapshot2);
+  const bChannels = hostB.listServerChannels(srv.id);
+  assert.equal(bChannels.some((c) => c.id === extraChan.id), false);
+});

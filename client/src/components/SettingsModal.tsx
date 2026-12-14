@@ -1,19 +1,58 @@
 import { useEffect, useRef, useState } from 'react';
-import { Mic, Volume2, X } from 'lucide-react';
+import { Camera, Mic, Trash2, User as UserIcon, Volume2, X } from 'lucide-react';
+import { api } from '../api';
 import type { UserAudioSettings } from '../audio/audioSettings';
 import type { User } from '../types';
+import { UserAvatar } from './UserAvatar';
 
 interface Props {
   user: User;
   settings: UserAudioSettings;
+  onUserUpdated: (user: User) => void;
   onChange: (next: UserAudioSettings) => void;
   onClose: () => void;
 }
 
-type SettingsPage = 'audio';
+type SettingsPage = 'audio' | 'profile';
 
-export function SettingsModal({ user, settings, onChange, onClose }: Props) {
-  const [page, setPage] = useState<SettingsPage>('audio');
+async function resizeImageToDataUrl(file: File, size = 128): Promise<string> {
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error('Falha ao ler imagem'));
+    reader.readAsDataURL(file);
+  });
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error('Imagem inválida'));
+    el.src = dataUrl;
+  });
+
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) throw new Error('Canvas indisponível');
+
+  const minSide = Math.min(img.width, img.height);
+  const sx = (img.width - minSide) / 2;
+  const sy = (img.height - minSide) / 2;
+  ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+
+  const webp = canvas.toDataURL('image/webp', 0.85);
+  return webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', 0.85);
+}
+
+export function SettingsModal({ user, settings, onUserUpdated, onChange, onClose }: Props) {
+  const [page, setPage] = useState<SettingsPage>('profile');
+  const [displayName, setDisplayName] = useState(user.displayName);
+  const [avatarDraft, setAvatarDraft] = useState<string | null>(user.avatar ?? null);
+  const [savingProfile, setSavingProfile] = useState(false);
+  const [profileMsg, setProfileMsg] = useState('');
+  const [profileError, setProfileError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [inputDevices, setInputDevices] = useState<MediaDeviceInfo[]>([]);
   const [outputDevices, setOutputDevices] = useState<MediaDeviceInfo[]>([]);
   const [testingMic, setTestingMic] = useState(false);
@@ -154,6 +193,13 @@ export function SettingsModal({ user, settings, onChange, onClose }: Props) {
             <span className="settings-user-sub">@{user.username}</span>
           </div>
           <button
+            className={`settings-nav-btn ${page === 'profile' ? 'active' : ''}`}
+            onClick={() => setPage('profile')}
+          >
+            <UserIcon size={16} />
+            <span>Perfil</span>
+          </button>
+          <button
             className={`settings-nav-btn ${page === 'audio' ? 'active' : ''}`}
             onClick={() => setPage('audio')}
           >
@@ -164,11 +210,120 @@ export function SettingsModal({ user, settings, onChange, onClose }: Props) {
 
         <div className="settings-content">
           <div className="modal-header">
-            <h3>Configurações de Áudio</h3>
+            <h3>{page === 'profile' ? 'Perfil do Usuário' : 'Configurações de Áudio'}</h3>
             <button className="icon-btn" onClick={onClose} title="Fechar">
               <X size={18} />
             </button>
           </div>
+
+          {page === 'profile' && (
+            <div className="settings-body">
+              {profileError && <div className="error-banner">{profileError}</div>}
+              {profileMsg && (
+                <div
+                  style={{
+                    background: 'rgba(35, 165, 89, 0.16)',
+                    border: '1px solid var(--green)',
+                    color: '#a3f0be',
+                    padding: '8px 12px',
+                    borderRadius: 6,
+                    fontSize: 13,
+                  }}
+                >
+                  {profileMsg}
+                </div>
+              )}
+
+              <div className="settings-group" style={{ flexDirection: 'row', alignItems: 'center', gap: 16 }}>
+                <UserAvatar displayName={displayName || user.username} avatar={avatarDraft} size={64} />
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept="image/*"
+                    style={{ display: 'none' }}
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      setProfileError('');
+                      setProfileMsg('');
+                      try {
+                        const resized = await resizeImageToDataUrl(file, 128);
+                        setAvatarDraft(resized);
+                      } catch (err) {
+                        setProfileError(err instanceof Error ? err.message : 'Erro ao processar imagem');
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <Camera size={14} />
+                      <span>Escolher Foto</span>
+                    </button>
+                    {avatarDraft && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--red)' }}
+                        onClick={() => setAvatarDraft(null)}
+                      >
+                        <Trash2 size={14} />
+                        <span>Remover</span>
+                      </button>
+                    )}
+                  </div>
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    Sua foto é sincronizada com todos os hosts do grupo.
+                  </span>
+                </div>
+              </div>
+
+              <div className="settings-group">
+                <label className="settings-label" htmlFor="profile-display-name">
+                  Nome de Exibição
+                </label>
+                <input
+                  id="profile-display-name"
+                  value={displayName}
+                  onChange={(e) => setDisplayName(e.target.value)}
+                  maxLength={32}
+                />
+              </div>
+
+              <div>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={savingProfile}
+                  onClick={async () => {
+                    setProfileError('');
+                    setProfileMsg('');
+                    setSavingProfile(true);
+                    try {
+                      const res = await api.updateProfile({
+                        displayName: displayName.trim() || user.username,
+                        avatar: avatarDraft,
+                      });
+                      onUserUpdated(res.user);
+                      setProfileMsg('Perfil atualizado e sincronizado!');
+                    } catch (err) {
+                      setProfileError(err instanceof Error ? err.message : 'Erro ao salvar perfil');
+                    } finally {
+                      setSavingProfile(false);
+                    }
+                  }}
+                >
+                  {savingProfile ? 'Salvando...' : 'Salvar Perfil'}
+                </button>
+              </div>
+            </div>
+          )}
 
           {page === 'audio' && (
             <div className="settings-body">

@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import {
+  AudioPresets,
   LocalAudioTrack,
   Participant,
   Room,
@@ -9,11 +10,15 @@ import {
   type TrackPublication,
 } from 'livekit-client';
 import {
+  Eye,
+  EyeOff,
   Maximize2,
   Mic,
   MicOff,
   Monitor,
   MonitorOff,
+  PanelRightClose,
+  PanelRightOpen,
   PhoneOff,
   ShieldCheck,
   Video,
@@ -128,6 +133,10 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
   const [fullscreenTileKey, setFullscreenTileKey] = useState<string | null>(null);
   // expanded: voice room fills the main content area (sidebar still visible)
   const [expanded, setExpanded] = useState(false);
+  // watchedStreams: tile keys the user explicitly clicked "Assistir" on
+  const [watchedStreams, setWatchedStreams] = useState<Set<string>>(() => new Set());
+  // hideSideUsers: hides the right-hand user column when screen shares are active
+  const [hideSideUsers, setHideSideUsers] = useState(false);
   const [, setRenderTick] = useState(0);
 
   const roomRef = useRef<Room | null>(null);
@@ -348,13 +357,26 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
       await room.localParticipant.setScreenShareEnabled(
         next,
         {
-          audio: true,
+          // Disable voice/mic DSP filters so shared media audio keeps full stereo fidelity
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+            restrictOwnAudio: true,
+            channelCount: 2,
+            sampleRate: 48000,
+          },
           // Higher quality settings for screen share
           // resolution: { width: 1280, height: 720, frameRate: 30 },
+          resolution: { width: 1920, height: 1080, frameRate: 60 },
           contentHint: 'detail',
         },
         {
           simulcast: false,
+          audioPreset: AudioPresets.musicHighQualityStereo,
+          forceStereo: true,
+          dtx: false,
+          red: false,
           screenShareEncoding: {
             maxBitrate: 8_000_000,
             maxFramerate: 30,
@@ -418,10 +440,11 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
     if (p !== room?.localParticipant) {
       for (const pub of pubs as RemoteTrackPublication[]) {
         if (pub.kind === Track.Kind.Audio && pub.track) {
-          const volumeKey =
-            pub.source === Track.Source.ScreenShareAudio
-              ? `screen-${p.identity}`
-              : p.identity;
+          const isScreenAudio = pub.source === Track.Source.ScreenShareAudio;
+          if (isScreenAudio && !watchedStreams.has(`scr-${p.identity}`)) {
+            continue;
+          }
+          const volumeKey = isScreenAudio ? `screen-${p.identity}` : p.identity;
           remoteAudioTracks.push({
             track: pub.track,
             volumeKey,
@@ -432,6 +455,146 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
   }
 
   const fullscreenTile = fullscreenTileKey ? tiles.find((t) => t.key === fullscreenTileKey) : null;
+  const screenTiles = tiles.filter((t) => t.isScreen);
+  const userTiles = tiles.filter((t) => !t.isScreen);
+  const hasScreenShares = screenTiles.length > 0;
+
+  // Prune watchedStreams keys whose videoTrack is no longer active
+  const activeVideoKeySig = tiles
+    .filter((t) => Boolean(t.videoTrack))
+    .map((t) => t.key)
+    .join('|');
+  useEffect(() => {
+    const activeKeys = new Set(activeVideoKeySig ? activeVideoKeySig.split('|') : []);
+    setWatchedStreams((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (activeKeys.has(k)) next.add(k);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [activeVideoKeySig]);
+
+  function startWatching(tileKey: string) {
+    setWatchedStreams((prev) => {
+      const next = new Set(prev);
+      next.add(tileKey);
+      return next;
+    });
+  }
+
+  function stopWatching(tileKey: string) {
+    setWatchedStreams((prev) => {
+      if (!prev.has(tileKey)) return prev;
+      const next = new Set(prev);
+      next.delete(tileKey);
+      return next;
+    });
+    if (fullscreenTileKey === tileKey) {
+      setFullscreenTileKey(null);
+    }
+  }
+
+  function renderMediaTile(tile: MediaTile) {
+    const name = tile.participant.name || tile.participant.identity;
+    const initial = name[0]?.toUpperCase() ?? 'U';
+    const isLocal = tile.participant === room?.localParticipant;
+    const pubs = Array.from(tile.participant.trackPublications.values()) as TrackPublication[];
+    const micPub = pubs.find(
+      (t) =>
+        t.source === Track.Source.Microphone ||
+        (t.kind === Track.Kind.Audio && t.source !== Track.Source.ScreenShareAudio)
+    );
+    const isMicMuted = isLocal ? !micEnabled : micPub ? micPub.isMuted : false;
+    const volumeKey = tile.isScreen
+      ? `screen-${tile.participant.identity}`
+      : tile.participant.identity;
+    const participantVol = audioSettings.participantVolumes[volumeKey] ?? 100;
+    const hasVideo = Boolean(tile.videoTrack);
+    const isWatching = hasVideo && watchedStreams.has(tile.key);
+
+    return (
+      <div
+        key={tile.key}
+        className={`media-tile ${tile.isSpeaking ? 'speaking' : ''} ${tile.isScreen ? 'screen' : ''}`}
+      >
+        {hasVideo && isWatching ? (
+          <VideoSurface track={tile.videoTrack!} />
+        ) : hasVideo ? (
+          <div className="stream-watch-prompt">
+            <div className="avatar-circle" style={{ width: 52, height: 52, fontSize: 20 }}>
+              {initial}
+            </div>
+            <span className="stream-watch-badge">
+              {tile.isScreen ? 'Compartilhando tela' : 'Câmera ligada'}
+            </span>
+            <button
+              type="button"
+              className="stream-watch-btn"
+              onClick={() => startWatching(tile.key)}
+            >
+              <Eye size={15} />
+              <span>Assistir</span>
+            </button>
+          </div>
+        ) : (
+          <div className="avatar-circle">{initial}</div>
+        )}
+
+        <div className="tile-label">
+          <span>{tile.isScreen ? `${name} (Tela)` : name}</span>
+          {!tile.isScreen && isMicMuted && (
+            <MicOff size={14} className="muted-icon" aria-label="Microfone mudo" />
+          )}
+        </div>
+
+        {isWatching && (
+          <button
+            type="button"
+            className="tile-unwatch-btn"
+            title="Parar de assistir"
+            onClick={() => stopWatching(tile.key)}
+          >
+            <EyeOff size={14} />
+          </button>
+        )}
+
+        {/* Fullscreen button on each tile */}
+        <button
+          type="button"
+          className="tile-fullscreen-btn"
+          title="Tela cheia no monitor"
+          onClick={() => {
+            if (hasVideo && !isWatching) startWatching(tile.key);
+            setFullscreenTileKey(tile.key === fullscreenTileKey ? null : tile.key);
+          }}
+        >
+          <Maximize2 size={14} />
+        </button>
+
+        {!isLocal && (
+          <div
+            className="tile-volume-control"
+            title={`Volume de ${tile.isScreen ? `${name} (Tela)` : name}: ${participantVol}%`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <Volume2 size={13} />
+            <input
+              type="range"
+              min={0}
+              max={100}
+              value={participantVol}
+              onChange={(e) =>
+                onUpdateParticipantVolume(volumeKey, Number(e.target.value))
+              }
+            />
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className={`voice-room${expanded ? ' voice-room-expanded' : ''}`}>
@@ -507,73 +670,48 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
             </div>
           )}
 
-          <div className="media-grid">
-            {tiles.map((tile) => {
-              const name = tile.participant.name || tile.participant.identity;
-              const initial = name[0]?.toUpperCase() ?? 'U';
-              const isLocal = tile.participant === room?.localParticipant;
-              const pubs = Array.from(tile.participant.trackPublications.values()) as TrackPublication[];
-              const micPub = pubs.find(
-                (t) =>
-                  t.source === Track.Source.Microphone ||
-                  (t.kind === Track.Kind.Audio && t.source !== Track.Source.ScreenShareAudio)
-              );
-              const isMicMuted = isLocal ? !micEnabled : micPub ? micPub.isMuted : false;
-              const volumeKey = tile.isScreen
-                ? `screen-${tile.participant.identity}`
-                : tile.participant.identity;
-              const participantVol =
-                audioSettings.participantVolumes[volumeKey] ?? 100;
-
-              return (
-                <div
-                  key={tile.key}
-                  className={`media-tile ${tile.isSpeaking ? 'speaking' : ''} ${tile.isScreen ? 'screen' : ''}`}
-                >
-                  {tile.videoTrack ? (
-                    <VideoSurface track={tile.videoTrack} />
-                  ) : (
-                    <div className="avatar-circle">{initial}</div>
-                  )}
-                  <div className="tile-label">
-                    <span>{tile.isScreen ? `${name} (Tela)` : name}</span>
-                    {!tile.isScreen && isMicMuted && (
-                      <MicOff size={14} className="muted-icon" aria-label="Microfone mudo" />
-                    )}
-                  </div>
-                  {/* Fullscreen button on each tile */}
+          {hasScreenShares ? (
+            <div className="media-stage">
+              <div className="media-stage-screens">
+                {hideSideUsers && (
                   <button
-                    className="tile-fullscreen-btn"
-                    title="Tela cheia no monitor"
-                    onClick={() => setFullscreenTileKey(tile.key === fullscreenTileKey ? null : tile.key)}
+                    type="button"
+                    className="show-side-users-btn"
+                    onClick={() => setHideSideUsers(false)}
+                    title="Mostrar usuários da grade"
                   >
-                    <Maximize2 size={14} />
+                    <PanelRightOpen size={14} />
+                    <span>Mostrar usuários ({userTiles.length})</span>
                   </button>
-                  {!isLocal && (
-                    <div
-                      className="tile-volume-control"
-                      title={`Volume de ${tile.isScreen ? `${name} (Tela)` : name}: ${participantVol}%`}
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <Volume2 size={13} />
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        value={participantVol}
-                        onChange={(e) =>
-                          onUpdateParticipantVolume(
-                            volumeKey,
-                            Number(e.target.value)
-                          )
-                        }
-                      />
-                    </div>
-                  )}
+                )}
+                <div className={`media-grid media-grid--screens ${screenTiles.length === 1 ? 'single-screen' : ''}`}>
+                  {screenTiles.map(renderMediaTile)}
                 </div>
-              );
-            })}
-          </div>
+              </div>
+
+              {!hideSideUsers && (
+                <aside className="media-stage-users">
+                  <div className="media-stage-users-header">
+                    <button
+                      type="button"
+                      className="hide-side-users-btn"
+                      onClick={() => setHideSideUsers(true)}
+                    >
+                      <PanelRightClose size={14} />
+                      <span>Ocultar usuários da grade</span>
+                    </button>
+                  </div>
+                  <div className="media-stage-users-list">
+                    {userTiles.map(renderMediaTile)}
+                  </div>
+                </aside>
+              )}
+            </div>
+          ) : (
+            <div className="media-grid">
+              {tiles.map(renderMediaTile)}
+            </div>
+          )}
           {remoteAudioTracks.map(({ track, volumeKey }) => {
             const participantVol = audioSettings.participantVolumes[volumeKey] ?? 100;
             const effectiveVolume = audioEnabled

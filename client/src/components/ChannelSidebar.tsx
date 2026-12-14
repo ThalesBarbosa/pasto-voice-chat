@@ -1,5 +1,7 @@
-import { Hash, Headphones, LogOut, Mic, MicOff, Monitor, MonitorOff, Plus, Settings, Trash2, Users, Volume2, VolumeX } from 'lucide-react';
+import { useState } from 'react';
+import { Check, Copy, Hash, Headphones, LogOut, Mic, MicOff, Monitor, MonitorOff, Plus, Settings, Trash2, Users, Volume2, VolumeX } from 'lucide-react';
 import type { Channel, ChannelType, Server, User, VoiceParticipantSummary } from '../types';
+import { UserAvatar } from './UserAvatar';
 
 interface Props {
   server: Server | null;
@@ -8,6 +10,9 @@ interface Props {
   connectedVoiceId: string | null;
   voicePresence: Record<string, VoiceParticipantSummary[]>;
   user: User;
+  isHost: boolean;
+  connectedHostAddress: string;
+  lastSyncedAt: number | null;
   // Quick voice controls (synced with VoiceRoom)
   voiceMicEnabled: boolean;
   voiceAudioEnabled: boolean;
@@ -31,6 +36,9 @@ export function ChannelSidebar({
   connectedVoiceId,
   voicePresence,
   user,
+  isHost,
+  connectedHostAddress,
+  lastSyncedAt,
   voiceMicEnabled,
   voiceAudioEnabled,
   voiceScreenEnabled,
@@ -45,9 +53,17 @@ export function ChannelSidebar({
   onToggleVoiceAudio,
   onToggleVoiceScreen,
 }: Props) {
+  const [copiedHostIp, setCopiedHostIp] = useState(false);
   const canManage = server?.role === 'owner' || server?.role === 'admin';
   const textChannels = channels.filter((c) => c.type === 'text');
   const voiceChannels = channels.filter((c) => c.type === 'voice');
+
+  function handleCopyHostAddress() {
+    if (!connectedHostAddress) return;
+    navigator.clipboard.writeText(connectedHostAddress).catch(() => {});
+    setCopiedHostIp(true);
+    window.setTimeout(() => setCopiedHostIp(false), 2000);
+  }
 
   return (
     <aside className="channel-sidebar">
@@ -161,10 +177,39 @@ export function ChannelSidebar({
         )}
       </div>
 
+      {connectedHostAddress && (
+        <div className="connected-host-bar">
+          <button
+            type="button"
+            className="connected-host-btn"
+            onClick={handleCopyHostAddress}
+            title={`Clique para copiar: ${connectedHostAddress}`}
+          >
+            <span className="connected-host-label">
+              {copiedHostIp
+                ? 'IP copiado!'
+                : `Conectado em ${connectedHostAddress.replace(/^https?:\/\//, '')}`}
+            </span>
+            {copiedHostIp ? <Check size={13} color="var(--green)" /> : <Copy size={13} />}
+          </button>
+        </div>
+      )}
+
       <div className="user-footer">
-        <div className="user-info">
-          <span className="user-display">{user.displayName}</span>
-          <span className="user-tag">@{user.username}</span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: 1 }}>
+          <UserAvatar displayName={user.displayName} avatar={user.avatar} size={32} />
+          <div className="user-info">
+            <span className="user-display" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {user.displayName}
+              </span>
+              {isHost && <span className="host-badge" title="Você é o Host ativo">HOST</span>}
+            </span>
+            <span className="user-tag">
+              @{user.username}
+              {lastSyncedAt ? ' · Sincronizado' : ''}
+            </span>
+          </div>
         </div>
         <div className="user-footer-actions">
           {/* Quick voice controls — only active when in a voice room */}
