@@ -112,6 +112,11 @@ export const api = {
       method: 'POST',
     });
   },
+  shutdownHost() {
+    return request<{ ok: boolean }>('/host/shutdown', {
+      method: 'POST',
+    });
+  },
   getSyncSnapshot() {
     return request<{ snapshot: SyncSnapshot }>('/sync/snapshot');
   },

@@ -24,12 +24,13 @@ import {
   saveReplicaSnapshot,
   setStoredIsHost,
 } from './sync/replicaStore';
-import { stopLocalHostProcess } from './sync/tauriHost';
+import { confirmAppClose, stopLocalHostProcess } from './sync/tauriHost';
 import type {
   Channel,
   ChannelType,
   ChatMessage,
   Server,
+  SyncSnapshot,
   User,
   VoiceParticipantSummary,
 } from './types';
@@ -38,6 +39,7 @@ export function App() {
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(getStoredToken());
   const [isHost, setIsHost] = useState<boolean>(getStoredIsHost());
+  const [disconnectNotice, setDisconnectNotice] = useState<string | null>(null);
   const [connectedHostAddress, setConnectedHostAddress] = useState<string>('');
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [checkingAuth, setCheckingAuth] = useState(Boolean(getStoredToken()));
@@ -67,8 +69,12 @@ export function App() {
   const activeChannelIdRef = useRef<string | null>(null);
   const activeServerIdRef = useRef<string | null>(null);
   const syncTimerRef = useRef<number | null>(null);
+  const isHostRef = useRef<boolean>(isHost);
+  const tokenRef = useRef<string | null>(token);
   activeChannelIdRef.current = activeChannelId;
   activeServerIdRef.current = activeServerId;
+  isHostRef.current = isHost;
+  tokenRef.current = token;
 
   const syncReplicaNow = useCallback(async () => {
     try {
@@ -161,6 +167,7 @@ export function App() {
           message?: ChatMessage;
           user?: User;
           rooms?: Record<string, VoiceParticipantSummary[]>;
+          snapshot?: SyncSnapshot;
         };
         if (data.type === 'voice:presence' && data.rooms) {
           setVoicePresence(data.rooms);
@@ -194,6 +201,22 @@ export function App() {
           scheduleReplicaSync();
         } else if (data.type === 'host:updated') {
           refreshHostAddress();
+        } else if (data.type === 'host:shutdown') {
+          // 1. Update local replica data from the host's final snapshot
+          if (data.snapshot) {
+            saveReplicaSnapshot(data.snapshot).catch(() => {});
+          }
+          // 2. Disconnect from voice/video and session cleanly
+          setConnectedVoiceId(null);
+          setStoredIsHost(false);
+          setIsHost(false);
+          setStoredToken(null);
+          setToken(null);
+          setUser(null);
+          setServers([]);
+          setActiveServerId(null);
+          setActiveChannelId(null);
+          setDisconnectNotice('O host encerrou o aplicativo. Seus dados locais foram atualizados.');
         }
       } catch {
         // Ignore malformed messages
@@ -258,13 +281,46 @@ export function App() {
     }
   }
 
-  function handleLogout() {
+  useEffect(() => {
+    let handlingClose = false;
+    const onBeforeClose = () => {
+      if (handlingClose) return;
+      handlingClose = true;
+
+      (async () => {
+        try {
+          if (isHostRef.current && tokenRef.current) {
+            // 1. Broadcast final snapshot to all connected users and disconnect them
+            await api.shutdownHost().catch(() => {});
+            await new Promise((resolve) => window.setTimeout(resolve, 250));
+            setStoredIsHost(false);
+          }
+          setConnectedVoiceId(null);
+          wsRef.current?.close();
+          wsRef.current = null;
+        } finally {
+          // 3. Stop all local Pasto processes and exit the Tauri app
+          await confirmAppClose().catch(() => {});
+        }
+      })();
+    };
+
+    window.addEventListener('pasto-before-close', onBeforeClose);
+    return () => {
+      window.removeEventListener('pasto-before-close', onBeforeClose);
+    };
+  }, []);
+
+  async function handleLogout() {
     if (isHost) {
-      api.releaseHost().catch(() => {});
-      stopLocalHostProcess().catch(() => {});
+      await api.shutdownHost().catch(() => {});
+      await new Promise((resolve) => window.setTimeout(resolve, 200));
+      await stopLocalHostProcess().catch(() => {});
       setStoredIsHost(false);
       setIsHost(false);
     }
+    setConnectedVoiceId(null);
+    setDisconnectNotice(null);
     setStoredToken(null);
     setToken(null);
     setUser(null);
@@ -284,7 +340,9 @@ export function App() {
   if (!user) {
     return (
       <AuthScreen
+        disconnectNotice={disconnectNotice}
         onAuth={(u, t, hostFlag) => {
+          setDisconnectNotice(null);
           setUser(u);
           setToken(t);
           setIsHost(hostFlag);

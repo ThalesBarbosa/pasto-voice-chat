@@ -20,6 +20,7 @@ import type { HostStatusResponse, SyncSnapshot, User } from '../types';
 
 interface Props {
   onAuth: (user: User, token: string, isHost: boolean) => void;
+  disconnectNotice?: string | null;
 }
 
 type AuthTab = 'connect' | 'host';
@@ -37,7 +38,7 @@ function getLocalHostDefault(): string {
   return 'https://localhost:8443';
 }
 
-export function AuthScreen({ onAuth }: Props) {
+export function AuthScreen({ onAuth, disconnectNotice }: Props) {
   const [tab, setTab] = useState<AuthTab>('connect');
   const [mode, setMode] = useState<'login' | 'register'>('login');
 
@@ -306,6 +307,15 @@ export function AuthScreen({ onAuth }: Props) {
             <span>Ser o Host</span>
           </button>
         </div>
+
+        {disconnectNotice && !error && (
+          <div className="host-conflict-banner" style={{ marginBottom: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+              <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+              <span>{disconnectNotice}</span>
+            </div>
+          </div>
+        )}
 
         {error && <div className="error-banner">{error}</div>}
 

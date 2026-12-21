@@ -26,6 +26,12 @@ export async function stopLocalHostProcess(): Promise<void> {
   await invoke('stop_local_host');
 }
 
+export async function confirmAppClose(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke('confirm_app_close');
+}
+
 export async function getLocalHostLog(): Promise<string> {
   const invoke = getTauriInvoke();
   if (!invoke) return '';
