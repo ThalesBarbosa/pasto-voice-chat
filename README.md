@@ -7,7 +7,10 @@ Aplicativo estilo Discord **self-hosted para Windows**, focado em **baixo consum
 - **Backend (`server/`)**: Node.js 24+ com TypeScript, `node:sqlite` nativo (sem compilação C++), WebSocket (`/ws`) para chat em tempo real e presença de voz, HTTPS automático com certificado autoassinado (`server/certs/`) e proxy `/livekit` para o SFU.
 - **SFU (`server/bin/livekit-server.exe`)**: Binário único em Go (~30 MB de RAM), suporta múltiplos usuários com câmera e compartilhamento de tela simultâneos.
 - **Frontend (`client/`)**: React + Vite + TypeScript + `livekit-client` + `@sapphi-red/web-noise-suppressor` (RNNoise WASM via AudioWorklet 48 kHz).
-- **Desktop Nativo (`client/src-tauri/`)**: Wrapper Tauri v2 usando WebView2 nativo do Windows, capaz de iniciar e encerrar automaticamente `scripts/start-local.ps1` quando o usuário escolhe ser o Host.
+- **Desktop Nativo (`client/src-tauri/`)**: Wrapper Tauri v2 usando WebView2 nativo do Windows, capaz de iniciar e encerrar automaticamente `scripts/start-local.ps1`, capturar áudio isolado por processo via **WASAPI Process Loopback** (48 kHz estéreo) e executar o encerramento ordenado do Host.
+- **Streaming de Tela (1080p 60fps) com Áudio Isolado**:
+  - No App Desktop, ao clicar em **Transmitir Tela**, você escolhe se o áudio virá da **Tela inteira** (áudio do sistema excluindo automaticamente **Pasto** e **Discord**) ou de **Apenas um aplicativo específico** (capturando exclusivamente o processo escolhido), sem filtros de voz e com vídeo em **1080p 60fps**.
+  - Para quem assiste na sala, tanto o vídeo quanto o áudio da transmissão só começam após clicar em **Assistir** e são interrompidos imediatamente ao sair da transmissão.
 - **Host Rotativo sem Conflitos**:
   - Tela inicial separada em duas abas (**Conectar ao Host** e **Ser o Host**) usando o mesmo login/cadastro, com opção **"Salvar credenciais"** armazenada apenas localmente.
   - Validação automática contra hosts conhecidos do grupo (`/api/host/status`) antes de iniciar como Host, bloqueando duplicidade e exibindo o IP correto do host ativo para conexão em um clique.
@@ -29,6 +32,7 @@ Aplicativo estilo Discord **self-hosted para Windows**, focado em **baixo consum
 ## 1. Setup do Ambiente de Desenvolvimento
 
 ### Pré-requisitos
+- **Windows 10 (build 20348+) ou Windows 11** (necessário para captura nativa de áudio por processo via WASAPI no App Desktop; versões anteriores ou navegador web usam apenas o `getDisplayMedia` padrão do navegador)
 - **Node.js 24+** e **npm**
 - **Microsoft Edge WebView2 Runtime** (já vem instalado no Windows 10/11)
 - **Git** (opcional, para versionamento)
@@ -71,8 +75,9 @@ npm.cmd run tauri:build
 ### Pelo App Desktop (`.exe` Tauri — autossuficiente)
 1. Abra o aplicativo **Pasto**.
 2. Na tela inicial, selecione a aba **Ser o Host**.
-3. O aplicativo validará se outro amigo do grupo já está hospedando. Caso não haja conflito, ao entrar, ele iniciará `scripts/start-local.ps1` automaticamente em segundo plano, restaurará sua cópia local sincronizada (se existir) e assumirá como Host (encerrando os processos locais ao sair ou fechar o app).
-4. Após o login, clique no botão **"Conectado em `<ip>`"** próximo à sua foto de perfil para copiar e enviar seu IP aos amigos.
+3. O aplicativo validará se outro amigo do grupo já está hospedando. Caso não haja conflito, ao entrar, ele iniciará `scripts/start-local.ps1` automaticamente em segundo plano, restaurará sua cópia local sincronizada (se existir) e assumirá como Host.
+4. Ao fechar o aplicativo ou sair da conta como Host, o Pasto executa o encerramento ordenado: envia o snapshot atualizado dos dados para todos os usuários conectados, desconecta os participantes com aviso na tela inicial e para todos os processos locais (`start-local.ps1`, servidor Node, captura de áudio e `livekit-server.exe`).
+5. Após o login, clique no botão **"Conectado em `<ip>`"** próximo à sua foto de perfil para copiar e enviar seu IP aos amigos.
 
 ### Manualmente (Terminal / Navegador)
 1. Certifique-se de que o projeto foi compilado (`npm.cmd run build`).

@@ -32,6 +32,15 @@ import {
   captureMicrophoneWithNoiseSuppression,
   type ProcessedAudioCapture,
 } from '../audio/noiseSuppression';
+import {
+  startScreenAudioTrack,
+  type NativeScreenAudioCapture,
+} from '../audio/screenAudioCapture';
+import {
+  isTauriApp,
+  listScreenAudioApps,
+  type ScreenAudioApp,
+} from '../sync/tauriHost';
 import type { UserAudioSettings } from '../audio/audioSettings';
 import type { Channel } from '../types';
 
@@ -137,11 +146,17 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
   const [watchedStreams, setWatchedStreams] = useState<Set<string>>(() => new Set());
   // hideSideUsers: hides the right-hand user column when screen shares are active
   const [hideSideUsers, setHideSideUsers] = useState(false);
+  const [showScreenAudioModal, setShowScreenAudioModal] = useState(false);
+  const [screenAudioMode, setScreenAudioMode] = useState<'system' | 'app'>('system');
+  const [screenAudioApps, setScreenAudioApps] = useState<ScreenAudioApp[]>([]);
+  const [selectedAudioPid, setSelectedAudioPid] = useState<number | null>(null);
   const [, setRenderTick] = useState(0);
 
   const roomRef = useRef<Room | null>(null);
   const audioCaptureRef = useRef<ProcessedAudioCapture | null>(null);
   const publishedAudioRef = useRef<LocalAudioTrack | null>(null);
+  const screenAudioCaptureRef = useRef<NativeScreenAudioCapture | null>(null);
+  const publishedScreenAudioRef = useRef<LocalAudioTrack | null>(null);
 
   const forceRefresh = () => setRenderTick((t) => t + 1);
 
@@ -172,6 +187,18 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
       RoomEvent.TrackUnmuted,
     ];
     events.forEach((ev) => room.on(ev, forceRefresh));
+
+    room.on(RoomEvent.LocalTrackUnpublished, (pub) => {
+      if (pub.source === Track.Source.ScreenShare && publishedScreenAudioRef.current) {
+        const audioTrack = publishedScreenAudioRef.current;
+        publishedScreenAudioRef.current = null;
+        room.localParticipant.unpublishTrack(audioTrack, true).catch(() => {});
+        screenAudioCaptureRef.current?.cleanup().catch(() => {});
+        screenAudioCaptureRef.current = null;
+        setScreenEnabled(false);
+        onScreenChange?.(false);
+      }
+    });
 
     // Keep speaking state updated even when noise suppression is off
     room.on(RoomEvent.ActiveSpeakersChanged, () => {
@@ -236,6 +263,8 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
       onConnectionChange(null);
       publishedAudioRef.current?.stop();
       audioCaptureRef.current?.cleanup().catch(() => { });
+      publishedScreenAudioRef.current?.stop();
+      screenAudioCaptureRef.current?.cleanup().catch(() => { });
       room.disconnect().catch(() => { });
     };
   }, [channel.id]);
@@ -349,25 +378,46 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
     forceRefresh();
   }
 
-  async function toggleScreenShare() {
+  async function stopScreenShare() {
+    const room = roomRef.current;
+    if (!room) return;
+    try {
+      await room.localParticipant.setScreenShareEnabled(false);
+    } catch {
+      // Ignore
+    }
+    if (publishedScreenAudioRef.current) {
+      const audioTrack = publishedScreenAudioRef.current;
+      publishedScreenAudioRef.current = null;
+      await room.localParticipant.unpublishTrack(audioTrack, true).catch(() => {});
+      audioTrack.stop();
+    }
+    await screenAudioCaptureRef.current?.cleanup().catch(() => {});
+    screenAudioCaptureRef.current = null;
+    setScreenEnabled(false);
+    onScreenChange?.(false);
+    forceRefresh();
+  }
+
+  async function startScreenShareWithAudio(mode: 'system' | 'app', targetPid?: number) {
     const room = roomRef.current;
     if (!room || status !== 'connected') return;
-    const next = !screenEnabled;
     try {
+      const useNativeAudio = isTauriApp();
       await room.localParticipant.setScreenShareEnabled(
-        next,
+        true,
         {
-          // Disable voice/mic DSP filters so shared media audio keeps full stereo fidelity
-          audio: {
-            echoCancellation: false,
-            noiseSuppression: false,
-            autoGainControl: false,
-            restrictOwnAudio: true,
-            channelCount: 2,
-            sampleRate: 48000,
-          },
-          // Higher quality settings for screen share
-          // resolution: { width: 1280, height: 720, frameRate: 30 },
+          // In Tauri desktop, video comes from getDisplayMedia (1080p60) and audio comes from WASAPI
+          audio: useNativeAudio
+            ? false
+            : {
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+                restrictOwnAudio: true,
+                channelCount: 2,
+                sampleRate: 48000,
+              },
           resolution: { width: 1920, height: 1080, frameRate: 60 },
           contentHint: 'detail',
         },
@@ -378,18 +428,56 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
           dtx: false,
           red: false,
           screenShareEncoding: {
-            maxBitrate: 8_000_000,
-            maxFramerate: 30,
+            maxBitrate: 10_000_000,
+            maxFramerate: 60,
             priority: 'high',
           },
         }
       );
-      setScreenEnabled(next);
-      onScreenChange?.(next);
+
+      if (useNativeAudio) {
+        const nativeAudio = await startScreenAudioTrack(mode, targetPid);
+        if (nativeAudio) {
+          screenAudioCaptureRef.current = nativeAudio;
+          const screenAudioTrack = new LocalAudioTrack(nativeAudio.track, undefined, false);
+          publishedScreenAudioRef.current = screenAudioTrack;
+          await room.localParticipant.publishTrack(screenAudioTrack, {
+            source: Track.Source.ScreenShareAudio,
+            audioPreset: AudioPresets.musicHighQualityStereo,
+            forceStereo: true,
+            dtx: false,
+            red: false,
+          });
+        }
+      }
+
+      setScreenEnabled(true);
+      onScreenChange?.(true);
       forceRefresh();
     } catch {
-      // User cancelled screen picker
+      await screenAudioCaptureRef.current?.cleanup().catch(() => {});
+      screenAudioCaptureRef.current = null;
+      publishedScreenAudioRef.current = null;
     }
+  }
+
+  async function toggleScreenShare() {
+    const room = roomRef.current;
+    if (!room || status !== 'connected') return;
+    if (screenEnabled) {
+      await stopScreenShare();
+      return;
+    }
+    if (isTauriApp()) {
+      const apps = await listScreenAudioApps().catch(() => []);
+      setScreenAudioApps(apps);
+      if (apps.length > 0 && !apps.some((a) => a.pid === selectedAudioPid)) {
+        setSelectedAudioPid(apps[0].pid);
+      }
+      setShowScreenAudioModal(true);
+      return;
+    }
+    await startScreenShareWithAudio('system');
   }
 
   async function handleDisconnect() {
@@ -782,6 +870,92 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
           <span>Sair</span>
         </button>
       </div>
+
+      {showScreenAudioModal && (
+        <div className="modal-backdrop" onClick={() => setShowScreenAudioModal(false)}>
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>Áudio da Transmissão (1080p 60fps)</h3>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setShowScreenAudioModal(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div className="modal-form">
+              <p className="hint-text" style={{ margin: 0 }}>
+                Pasto e Discord são bloqueados automaticamente do áudio transmitido.
+              </p>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="screenAudioMode"
+                  checked={screenAudioMode === 'system'}
+                  onChange={() => setScreenAudioMode('system')}
+                />
+                <span>Tela inteira (áudio do sistema, sem Pasto e Discord)</span>
+              </label>
+
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+                <input
+                  type="radio"
+                  name="screenAudioMode"
+                  checked={screenAudioMode === 'app'}
+                  onChange={() => setScreenAudioMode('app')}
+                />
+                <span>Apenas um aplicativo específico</span>
+              </label>
+
+              {screenAudioMode === 'app' && (
+                <label>
+                  Aplicativo para capturar áudio
+                  <select
+                    value={selectedAudioPid ?? ''}
+                    onChange={(e) => setSelectedAudioPid(Number(e.target.value) || null)}
+                  >
+                    {screenAudioApps.length === 0 ? (
+                      <option value="">Nenhum aplicativo encontrado</option>
+                    ) : (
+                      screenAudioApps.map((app) => (
+                        <option key={app.pid} value={app.pid}>
+                          {app.title} ({app.exeName})
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </label>
+              )}
+
+              <div className="modal-actions">
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => setShowScreenAudioModal(false)}
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={screenAudioMode === 'app' && !selectedAudioPid}
+                  onClick={() => {
+                    setShowScreenAudioModal(false);
+                    startScreenShareWithAudio(
+                      screenAudioMode,
+                      screenAudioMode === 'app' ? (selectedAudioPid ?? undefined) : undefined
+                    );
+                  }}
+                >
+                  Escolher tela/janela e Transmitir
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 });

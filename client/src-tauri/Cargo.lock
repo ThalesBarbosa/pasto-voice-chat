@@ -2195,6 +2195,8 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]

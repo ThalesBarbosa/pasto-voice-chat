@@ -32,6 +32,39 @@ export async function confirmAppClose(): Promise<void> {
   await invoke('confirm_app_close');
 }
 
+export interface ScreenAudioApp {
+  pid: number;
+  name: string;
+  exeName: string;
+  title: string;
+}
+
+export async function listScreenAudioApps(): Promise<ScreenAudioApp[]> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return [];
+  return invoke<ScreenAudioApp[]>('list_screen_audio_apps');
+}
+
+export async function startNativeScreenAudioCapture(
+  mode: 'system' | 'app',
+  targetPid?: number
+): Promise<number> {
+  const invoke = getTauriInvoke();
+  if (!invoke) {
+    throw new Error('Captura nativa de áudio disponível apenas no aplicativo desktop Pasto.');
+  }
+  return invoke<number>('start_screen_audio_capture', {
+    mode,
+    targetPid: targetPid ?? null,
+  });
+}
+
+export async function stopNativeScreenAudioCapture(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke('stop_screen_audio_capture');
+}
+
 export async function getLocalHostLog(): Promise<string> {
   const invoke = getTauriInvoke();
   if (!invoke) return '';
