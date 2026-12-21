@@ -7,4 +7,5 @@ server/certs/
 server/bin/
 client/dist/
 client/src-tauri/target/
+release/
 .env

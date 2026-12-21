@@ -63,9 +63,23 @@ npm.cmd run dev:client
 # ou: npm.cmd run tauri:dev
 ```
 
-### Gerar o executável `.exe` (Tauri v2)
+### Gerar o executável `.exe` e o pacote de Host (`.zip`)
 ```powershell
 npm.cmd run tauri:build
+```
+Ao final do `tauri:build`, além do `pasto.exe` e dos instaladores NSIS/MSI, o script [scripts/package-host.ps1](scripts/package-host.ps1) gera automaticamente o arquivo **`release/Pasto-Host.zip`** pronto para compartilhar com quem for rodar como Host.
+
+#### Quando gerar um novo build
+- **Alterou `client/` ou `client/src-tauri/`:** execute `npm.cmd run tauri:build` para atualizar o `pasto.exe`, os instaladores e o `release/Pasto-Host.zip` juntos.
+- **Alterou apenas `server/` ou `scripts/`:** execute `npm.cmd run build:server` e depois `npm.cmd run package:host` (regera apenas o `.zip`, sem recompilar o binário Rust).
+
+#### O que o `release/Pasto-Host.zip` inclui
+- `pasto.exe`, `scripts/` (`start-local.ps1` e `setup-livekit.ps1`), `server/` (`dist/`, `node_modules/`, `livekit.yaml`, `bin/livekit-server.exe`), `client/dist/` (acesso opcional via navegador) e um arquivo **`LEIA-ME.txt`** com o passo a passo para o usuário que receber o pacote.
+- Banco local (`pasto.db*`) e certificados (`server/certs/`) **não** são incluídos — cada Host gera os seus automaticamente.
+
+Caso queira gerar apenas o `.zip` novamente sem recompilar o binário Rust:
+```powershell
+npm.cmd run package:host
 ```
 
 ---
