@@ -435,7 +435,8 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
         }
       );
 
-      if (useNativeAudio) {
+      const ENABLE_NATIVE_SCREEN_AUDIO = true;
+      if (ENABLE_NATIVE_SCREEN_AUDIO && useNativeAudio) {
         const nativeAudio = await startScreenAudioTrack(mode, targetPid);
         if (nativeAudio) {
           screenAudioCaptureRef.current = nativeAudio;

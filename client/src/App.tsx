@@ -24,7 +24,7 @@ import {
   saveReplicaSnapshot,
   setStoredIsHost,
 } from './sync/replicaStore';
-import { confirmAppClose, stopLocalHostProcess } from './sync/tauriHost';
+import { cancelAppClose, confirmAppClose, stopLocalHostProcess } from './sync/tauriHost';
 import type {
   Channel,
   ChannelType,
@@ -286,6 +286,17 @@ export function App() {
     const onBeforeClose = () => {
       if (handlingClose) return;
       handlingClose = true;
+
+      if (isHostRef.current && tokenRef.current) {
+        const confirmed = window.confirm(
+          'Você está atuando como Host. Tem certeza que deseja desconectar todos os usuários e encerrar o serviço de host?'
+        );
+        if (!confirmed) {
+          handlingClose = false;
+          cancelAppClose().catch(() => {});
+          return;
+        }
+      }
 
       (async () => {
         try {

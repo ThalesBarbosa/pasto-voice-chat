@@ -167,6 +167,13 @@ fn confirm_app_close(app_handle: tauri::AppHandle) {
 }
 
 #[tauri::command]
+fn cancel_app_close(app_handle: tauri::AppHandle) {
+    if let Some(state) = app_handle.try_state::<ClosingState>() {
+        state.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
 fn get_local_host_log() -> Result<String, String> {
     let log_path = std::env::temp_dir().join("pasto-host.log");
     let content = std::fs::read_to_string(&log_path).unwrap_or_default();
@@ -180,6 +187,19 @@ fn get_local_host_log() -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    {
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !existing.contains("--ignore-certificate-errors") {
+            let updated = if existing.trim().is_empty() {
+                "--ignore-certificate-errors".to_string()
+            } else {
+                format!("{existing} --ignore-certificate-errors")
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", updated);
+        }
+    }
+
     let app = tauri::Builder::default()
         .manage(HostProcessState(Mutex::new(None)))
         .manage(ScreenAudioCaptureState(Mutex::new(None)))
@@ -188,6 +208,7 @@ pub fn run() {
             start_local_host,
             stop_local_host,
             confirm_app_close,
+            cancel_app_close,
             get_local_host_log,
             list_screen_audio_apps,
             start_screen_audio_capture,
@@ -215,13 +236,6 @@ pub fn run() {
                             "window.dispatchEvent(new CustomEvent('pasto-before-close'))",
                         );
                     }
-                    // Safety fallback so the app never hangs if the frontend does not respond
-                    let handle = app_handle.clone();
-                    std::thread::spawn(move || {
-                        std::thread::sleep(std::time::Duration::from_millis(3500));
-                        stop_all_pasto_processes(&handle);
-                        handle.exit(0);
-                    });
                 }
             }
             tauri::RunEvent::Exit => {

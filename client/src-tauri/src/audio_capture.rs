@@ -320,10 +320,28 @@ mod win_impl {
         ctx.apps
     }
 
+    fn log_audio(msg: &str) {
+        let path = std::env::temp_dir().join("pasto-audio-capture.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let _ = writeln!(f, "[{ms}] {msg}");
+            let _ = f.flush();
+        }
+    }
+
     #[implement(IActivateAudioInterfaceCompletionHandler)]
     struct ActivationHandler {
-        done_event: windows::Win32::Foundation::HANDLE,
-        result: Mutex<Option<windows::core::Result<IAudioClient>>>,
+        state: Arc<(
+            Mutex<Option<windows::core::Result<IAudioClient>>>,
+            std::sync::Condvar,
+        )>,
     }
 
     impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
@@ -331,39 +349,46 @@ mod win_impl {
             &self,
             operation: windows_core::Ref<'_, IActivateAudioInterfaceAsyncOperation>,
         ) -> windows::core::Result<()> {
+            log_audio("ActivateCompleted: entered");
             let res = (|| {
                 let op = operation.as_ref().ok_or_else(|| {
                     windows::core::Error::from_hresult(windows::Win32::Foundation::E_POINTER)
                 })?;
                 let mut hr = windows::core::HRESULT(0);
                 let mut unknown: Option<IUnknown> = None;
+                log_audio("ActivateCompleted: calling GetActivateResult");
                 unsafe { op.GetActivateResult(&mut hr, &mut unknown)? };
+                log_audio(&format!("ActivateCompleted: GetActivateResult hr=0x{:08x}", hr.0 as u32));
                 hr.ok()?;
                 let unk = unknown.ok_or_else(|| {
                     windows::core::Error::from_hresult(windows::Win32::Foundation::E_NOINTERFACE)
                 })?;
+                log_audio("ActivateCompleted: casting to IAudioClient");
                 unk.cast::<IAudioClient>()
             })();
-            if let Ok(mut guard) = self.result.lock() {
+            log_audio(&format!("ActivateCompleted: done ok={}", res.is_ok()));
+            if let Ok(mut guard) = self.state.0.lock() {
                 *guard = Some(res);
-            }
-            unsafe {
-                let _ = SetEvent(self.done_event);
+                self.state.1.notify_all();
             }
             Ok(())
         }
     }
 
     fn activate_process_loopback(pid: u32) -> windows::core::Result<IAudioClient> {
+        log_audio(&format!("activate_process_loopback({pid}): start"));
         unsafe {
-            let done_event = CreateEventW(None, false, false, None)?;
+            let state: Arc<(
+                Mutex<Option<windows::core::Result<IAudioClient>>>,
+                std::sync::Condvar,
+            )> = Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+
             let handler = ActivationHandler {
-                done_event,
-                result: Mutex::new(None),
+                state: Arc::clone(&state),
             };
             let handler_iface: IActivateAudioInterfaceCompletionHandler = handler.into();
 
-            let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            let mut params = Box::new(AUDIOCLIENT_ACTIVATION_PARAMS {
                 ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
                 Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                     ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
@@ -371,9 +396,9 @@ mod win_impl {
                         ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
                     },
                 },
-            };
+            });
 
-            let prop = PROPVARIANT {
+            let prop = std::mem::ManuallyDrop::new(PROPVARIANT {
                 Anonymous: PROPVARIANT_0 {
                     Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
                         vt: VT_BLOB,
@@ -383,27 +408,36 @@ mod win_impl {
                         Anonymous: PROPVARIANT_0_0_0 {
                             blob: BLOB {
                                 cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                                pBlobData: &mut params as *mut _ as *mut u8,
+                                pBlobData: params.as_mut() as *mut _ as *mut u8,
                             },
                         },
                     }),
                 },
-            };
+            });
 
+            log_audio(&format!("activate_process_loopback({pid}): calling ActivateAudioInterfaceAsync"));
             let _op = ActivateAudioInterfaceAsync(
                 VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
                 &IAudioClient::IID,
-                Some(&prop),
+                Some(&*prop),
                 &handler_iface,
             )?;
+            log_audio(&format!("activate_process_loopback({pid}): waiting for callback"));
 
-            WaitForSingleObject(done_event, 3000);
-            let _ = CloseHandle(done_event);
-
-            let raw: &ActivationHandler = handler_iface.as_impl();
-            let guard = raw.result.lock().map_err(|_| {
+            let guard = state.0.lock().map_err(|_| {
                 windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
             })?;
+            let (guard, timeout) = state
+                .1
+                .wait_timeout_while(guard, Duration::from_secs(3), |res| res.is_none())
+                .map_err(|_| {
+                    windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+                })?;
+
+            // Keep params, prop, and _op alive until the wait completes
+            let _ = (&params, &prop, &_op);
+            log_audio(&format!("activate_process_loopback({pid}): wait finished timed_out={}", timeout.timed_out()));
+
             match &*guard {
                 Some(Ok(client)) => Ok(client.clone()),
                 Some(Err(e)) => Err(e.clone()),
@@ -418,8 +452,10 @@ mod win_impl {
 
     fn spawn_pid_capture(pid: u32, queue: SampleQueue, stop_flag: Arc<AtomicBool>) -> JoinHandle<()> {
         thread::spawn(move || unsafe {
+            log_audio(&format!("spawn_pid_capture({pid}): CoInitializeEx"));
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             if let Ok(audio_client) = activate_process_loopback(pid) {
+                log_audio(&format!("spawn_pid_capture({pid}): Initialize"));
                 let wfx = WAVEFORMATEX {
                     wFormatTag: WAVE_FORMAT_IEEE_FLOAT_TAG,
                     nChannels: 2,
@@ -438,11 +474,16 @@ mod win_impl {
                     .Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wfx, None)
                     .is_ok()
                 {
+                    log_audio(&format!("spawn_pid_capture({pid}): CreateEventW"));
                     if let Ok(sample_event) = CreateEventW(None, false, false, None) {
+                        log_audio(&format!("spawn_pid_capture({pid}): SetEventHandle"));
                         if audio_client.SetEventHandle(sample_event).is_ok() {
+                            log_audio(&format!("spawn_pid_capture({pid}): GetService IAudioCaptureClient"));
                             if let Ok(capture_client) = audio_client.GetService::<IAudioCaptureClient>()
                             {
+                                log_audio(&format!("spawn_pid_capture({pid}): Start"));
                                 if audio_client.Start().is_ok() {
+                                    let mut logged_first = false;
                                     while !stop_flag.load(Ordering::Relaxed) {
                                         let wait = WaitForSingleObject(sample_event, 100);
                                         if wait != WAIT_OBJECT_0 {
@@ -456,6 +497,9 @@ mod win_impl {
                                             let mut data_ptr: *mut u8 = std::ptr::null_mut();
                                             let mut num_frames: u32 = 0;
                                             let mut buf_flags: u32 = 0;
+                                            if !logged_first {
+                                                log_audio(&format!("spawn_pid_capture({pid}): first GetBuffer"));
+                                            }
                                             if capture_client
                                                 .GetBuffer(
                                                     &mut data_ptr,
@@ -469,27 +513,37 @@ mod win_impl {
                                                 break;
                                             }
                                             let sample_count = (num_frames as usize) * 2;
-                                            if let Ok(mut q) = queue.lock() {
-                                                if (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32))
-                                                    != 0
-                                                    || data_ptr.is_null()
-                                                {
-                                                    for _ in 0..sample_count {
-                                                        q.push_back(0.0);
+                                            if sample_count > 0 {
+                                                if let Ok(mut q) = queue.lock() {
+                                                    if (buf_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32))
+                                                        != 0
+                                                        || data_ptr.is_null()
+                                                    {
+                                                        for _ in 0..sample_count {
+                                                            q.push_back(0.0);
+                                                        }
+                                                    } else {
+                                                        let raw_bytes = std::slice::from_raw_parts(
+                                                            data_ptr,
+                                                            sample_count * 4,
+                                                        );
+                                                        for chunk in raw_bytes.chunks_exact(4) {
+                                                            q.push_back(f32::from_le_bytes([
+                                                                chunk[0], chunk[1], chunk[2], chunk[3],
+                                                            ]));
+                                                        }
                                                     }
-                                                } else {
-                                                    let slice = std::slice::from_raw_parts(
-                                                        data_ptr as *const f32,
-                                                        sample_count,
-                                                    );
-                                                    q.extend(slice.iter().copied());
-                                                }
-                                                // Cap queue at ~200ms (19200 f32 samples) to prevent latency drift
-                                                while q.len() > 19_200 {
-                                                    q.pop_front();
+                                                    // Cap queue at ~200ms (19200 f32 samples) to prevent latency drift
+                                                    while q.len() > 19_200 {
+                                                        q.pop_front();
+                                                    }
                                                 }
                                             }
                                             let _ = capture_client.ReleaseBuffer(num_frames);
+                                            if !logged_first {
+                                                log_audio(&format!("spawn_pid_capture({pid}): first ReleaseBuffer ok num_frames={num_frames}"));
+                                                logged_first = true;
+                                            }
                                         }
                                     }
                                     let _ = audio_client.Stop();

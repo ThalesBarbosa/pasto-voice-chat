@@ -32,6 +32,12 @@ export async function confirmAppClose(): Promise<void> {
   await invoke('confirm_app_close');
 }
 
+export async function cancelAppClose(): Promise<void> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return;
+  await invoke('cancel_app_close');
+}
+
 export interface ScreenAudioApp {
   pid: number;
   name: string;

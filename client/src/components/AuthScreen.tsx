@@ -177,8 +177,11 @@ export function AuthScreen({ onAuth, disconnectNotice }: Props) {
       let local = await probeHostStatus(targetLocal, 2000);
       setLocalStatus(local);
 
+      const cleanUser = username.trim().toLowerCase();
       const conflict = await checkGroupHostsConflict(local);
-      if (conflict.conflict && conflict.activeHostUrl) {
+      const conflictUsername = conflict.status?.activeHost?.username?.toLowerCase();
+      const isSelfConflict = Boolean(conflictUsername && conflictUsername === cleanUser);
+      if (conflict.conflict && conflict.activeHostUrl && !isSelfConflict) {
         const active = conflict.status?.activeHost;
         const label = active?.displayName || active?.username || conflict.activeHostUrl;
         setConflictHost({ url: conflict.activeHostUrl, label });
@@ -217,7 +220,6 @@ export function AuthScreen({ onAuth, disconnectNotice }: Props) {
         }
       }
 
-      const cleanUser = username.trim().toLowerCase();
       if (
         local.activeHost?.username &&
         local.activeHost.username.toLowerCase() !== cleanUser
