@@ -778,15 +778,15 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
                       : fullscreenTile.participant.name || fullscreenTile.participant.identity}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  className="tile-fullscreen-exit"
-                  onClick={() => setFullscreenTileKey(null)}
-                  title="Sair da tela cheia (Esc)"
-                >
-                  <Minimize2 size={18} />
-                </button>
               </div>
+              <button
+                type="button"
+                className="tile-fullscreen-exit"
+                onClick={() => setFullscreenTileKey(null)}
+                title="Sair da tela cheia (Esc)"
+              >
+                <Minimize2 size={18} />
+              </button>
             </div>
           )}
 
