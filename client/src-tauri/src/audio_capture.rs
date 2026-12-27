@@ -250,13 +250,56 @@ mod win_impl {
         }
     }
 
+    fn build_parent_pid_map() -> HashMap<u32, u32> {
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut map = HashMap::new();
+        unsafe {
+            let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return map;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            if Process32FirstW(snapshot, &mut entry).is_ok() {
+                loop {
+                    map.insert(entry.th32ProcessID, entry.th32ParentProcessID);
+                    if Process32NextW(snapshot, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+        map
+    }
+
     pub fn is_excluded_process(pid: u32) -> bool {
-        if pid == 0 || pid == std::process::id() {
+        let self_pid = std::process::id();
+        if pid == 0 || pid == self_pid {
             return true;
         }
-        if let Some(exe) = get_process_exe_name(pid) {
-            let lower = exe.to_ascii_lowercase();
-            return EXCLUDED_EXES.iter().any(|&ex| lower == ex);
+        let parents = build_parent_pid_map();
+        let mut current = pid;
+        let mut depth = 0;
+        while current != 0 && depth < 16 {
+            if current == self_pid {
+                return true;
+            }
+            if let Some(exe) = get_process_exe_name(current) {
+                let lower = exe.to_ascii_lowercase();
+                if EXCLUDED_EXES.iter().any(|&ex| lower == ex) {
+                    return true;
+                }
+            }
+            match parents.get(&current).copied() {
+                Some(parent) if parent != current => current = parent,
+                _ => break,
+            }
+            depth += 1;
         }
         false
     }

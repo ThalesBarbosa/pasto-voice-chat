@@ -76,3 +76,13 @@ export async function getLocalHostLog(): Promise<string> {
   if (!invoke) return '';
   return invoke<string>('get_local_host_log');
 }
+
+export interface RadminVpnStatus {
+  running: boolean;
+}
+
+export async function getRadminVpnStatus(): Promise<RadminVpnStatus | null> {
+  const invoke = getTauriInvoke();
+  if (!invoke) return null;
+  return invoke<RadminVpnStatus>('get_radmin_vpn_status');
+}

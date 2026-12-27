@@ -157,6 +157,8 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
   const publishedAudioRef = useRef<LocalAudioTrack | null>(null);
   const screenAudioCaptureRef = useRef<NativeScreenAudioCapture | null>(null);
   const publishedScreenAudioRef = useRef<LocalAudioTrack | null>(null);
+  const sfxVolumeRef = useRef<number>(audioSettings.sfxVolume);
+  sfxVolumeRef.current = audioSettings.sfxVolume;
 
   const forceRefresh = () => setRenderTick((t) => t + 1);
 
@@ -187,6 +189,22 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
       RoomEvent.TrackUnmuted,
     ];
     events.forEach((ev) => room.on(ev, forceRefresh));
+
+    const playJoinSound = () => {
+      try {
+        const vol = Math.max(0, Math.min(1, sfxVolumeRef.current / 100));
+        if (vol <= 0) return;
+        const audio = new Audio('/sounds/moo.mp3');
+        audio.volume = vol;
+        audio.play().catch(() => {});
+      } catch {
+        // Ignore playback errors (e.g. autoplay restrictions)
+      }
+    };
+
+    room.on(RoomEvent.ParticipantConnected, () => {
+      playJoinSound();
+    });
 
     room.on(RoomEvent.LocalTrackUnpublished, (pub) => {
       if (pub.source === Track.Source.ScreenShare && publishedScreenAudioRef.current) {
@@ -220,6 +238,7 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
           await room.disconnect();
           return;
         }
+        playJoinSound();
 
         const capture = await captureMicrophoneWithNoiseSuppression({
           enableRnnoise: true,
@@ -544,6 +563,17 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
   }
 
   const fullscreenTile = fullscreenTileKey ? tiles.find((t) => t.key === fullscreenTileKey) : null;
+
+  useEffect(() => {
+    if (!fullscreenTileKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setFullscreenTileKey(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [fullscreenTileKey]);
   const screenTiles = tiles.filter((t) => t.isScreen);
   const userTiles = tiles.filter((t) => !t.isScreen);
   const hasScreenShares = screenTiles.length > 0;
@@ -749,9 +779,10 @@ export const VoiceRoom = forwardRef<VoiceRoomHandle, Props>(function VoiceRoom(
                   </span>
                 </div>
                 <button
+                  type="button"
                   className="tile-fullscreen-exit"
                   onClick={() => setFullscreenTileKey(null)}
-                  title="Sair da tela cheia"
+                  title="Sair da tela cheia (Esc)"
                 >
                   <Minimize2 size={18} />
                 </button>

@@ -160,6 +160,34 @@ fn stop_local_host(app_handle: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RadminVpnStatus {
+    running: bool,
+}
+
+#[tauri::command]
+fn get_radmin_vpn_status() -> RadminVpnStatus {
+    #[cfg(target_os = "windows")]
+    {
+        let running = Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq RvRvpnGui.exe", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| {
+                let text = String::from_utf8_lossy(&o.stdout).to_lowercase();
+                text.contains("rvrvpngui.exe")
+            })
+            .unwrap_or(false);
+
+        RadminVpnStatus { running }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        RadminVpnStatus { running: true }
+    }
+}
+
 #[tauri::command]
 fn confirm_app_close(app_handle: tauri::AppHandle) {
     stop_all_pasto_processes(&app_handle);
@@ -210,6 +238,7 @@ pub fn run() {
             confirm_app_close,
             cancel_app_close,
             get_local_host_log,
+            get_radmin_vpn_status,
             list_screen_audio_apps,
             start_screen_audio_capture,
             stop_screen_audio_capture

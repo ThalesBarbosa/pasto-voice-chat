@@ -158,6 +158,8 @@ export function App() {
 
     const ws = new WebSocket(getWsUrl(token));
     wsRef.current = ws;
+    let closedByClient = false;
+    let closedByShutdown = false;
 
     ws.onmessage = (ev) => {
       try {
@@ -202,6 +204,7 @@ export function App() {
         } else if (data.type === 'host:updated') {
           refreshHostAddress();
         } else if (data.type === 'host:shutdown') {
+          closedByShutdown = true;
           // 1. Update local replica data from the host's final snapshot
           if (data.snapshot) {
             saveReplicaSnapshot(data.snapshot).catch(() => {});
@@ -223,7 +226,25 @@ export function App() {
       }
     };
 
+    ws.onclose = () => {
+      if (closedByClient || closedByShutdown) return;
+      // Unexpected disconnect (e.g. host crashed, closed abruptly, or VPN/network dropped)
+      setConnectedVoiceId(null);
+      setStoredIsHost(false);
+      setIsHost(false);
+      setStoredToken(null);
+      setToken(null);
+      setUser(null);
+      setServers([]);
+      setActiveServerId(null);
+      setActiveChannelId(null);
+      setDisconnectNotice(
+        'A conexão com o host foi perdida. Verifique se o host ainda está online e tente conectar novamente.'
+      );
+    };
+
     return () => {
+      closedByClient = true;
       if (syncTimerRef.current !== null) {
         window.clearTimeout(syncTimerRef.current);
         syncTimerRef.current = null;
