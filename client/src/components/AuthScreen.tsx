@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, CheckCircle2, Plus, RefreshCw, Server, Users, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Info, Plus, RefreshCw, Server, Users, X } from 'lucide-react';
 import { api, getDefaultServerUrl, setServerUrl, setStoredToken } from '../api';
 import {
   addKnownHost,
@@ -15,7 +15,13 @@ import {
   saveReplicaSnapshot,
   setStoredIsHost,
 } from '../sync/replicaStore';
-import { getLocalHostLog, isTauriApp, startLocalHostProcess } from '../sync/tauriHost';
+import {
+  getLocalHostLog,
+  getRadminVpnStatus,
+  isTauriApp,
+  startLocalHostProcess,
+  type RadminVpnStatus,
+} from '../sync/tauriHost';
 import type { HostStatusResponse, SyncSnapshot, User } from '../types';
 
 interface Props {
@@ -57,6 +63,35 @@ export function AuthScreen({ onAuth, disconnectNotice }: Props) {
   const [knownHosts, setKnownHosts] = useState<string[]>(() => loadKnownHosts());
   const [knownHostStatuses, setKnownHostStatuses] = useState<Record<string, HostStatusResponse | null>>({});
   const [probingKnown, setProbingKnown] = useState(false);
+  const [radminStatus, setRadminStatus] = useState<RadminVpnStatus | null>(null);
+  const [checkingRadmin, setCheckingRadmin] = useState(false);
+
+  const checkRadmin = useCallback(async () => {
+    if (!isTauriApp()) return;
+    setCheckingRadmin(true);
+    try {
+      const status = await getRadminVpnStatus();
+      setRadminStatus(status);
+    } catch {
+      setRadminStatus(null);
+    } finally {
+      setCheckingRadmin(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    checkRadmin();
+  }, [checkRadmin]);
+
+  useEffect(() => {
+    if (!isTauriApp()) return;
+    const timer = window.setInterval(() => {
+      checkRadmin();
+    }, 3000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [checkRadmin]);
 
   // Tab 2: Become the Host
   const [localHostAddr, setLocalHostAddr] = useState(getLocalHostDefault);
@@ -177,8 +212,11 @@ export function AuthScreen({ onAuth, disconnectNotice }: Props) {
       let local = await probeHostStatus(targetLocal, 2000);
       setLocalStatus(local);
 
+      const cleanUser = username.trim().toLowerCase();
       const conflict = await checkGroupHostsConflict(local);
-      if (conflict.conflict && conflict.activeHostUrl) {
+      const conflictUsername = conflict.status?.activeHost?.username?.toLowerCase();
+      const isSelfConflict = Boolean(conflictUsername && conflictUsername === cleanUser);
+      if (conflict.conflict && conflict.activeHostUrl && !isSelfConflict) {
         const active = conflict.status?.activeHost;
         const label = active?.displayName || active?.username || conflict.activeHostUrl;
         setConflictHost({ url: conflict.activeHostUrl, label });
@@ -217,7 +255,6 @@ export function AuthScreen({ onAuth, disconnectNotice }: Props) {
         }
       }
 
-      const cleanUser = username.trim().toLowerCase();
       if (
         local.activeHost?.username &&
         local.activeHost.username.toLowerCase() !== cleanUser
@@ -308,6 +345,27 @@ export function AuthScreen({ onAuth, disconnectNotice }: Props) {
           </button>
         </div>
 
+        {radminStatus && !radminStatus.running && (
+          <div className="host-conflict-banner" style={{ marginBottom: 10 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <AlertTriangle size={16} style={{ flexShrink: 0 }} />
+                <span>Radmin VPN não está aberto.</span>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ padding: 2 }}
+                onClick={checkRadmin}
+                disabled={checkingRadmin}
+                title="Verificar Radmin VPN novamente"
+              >
+                <RefreshCw size={12} className={checkingRadmin ? 'spin' : ''} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {disconnectNotice && !error && (
           <div className="host-conflict-banner" style={{ marginBottom: 10 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
@@ -334,7 +392,24 @@ export function AuthScreen({ onAuth, disconnectNotice }: Props) {
             {knownHosts.length > 0 && (
               <div className="known-hosts-wrap">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                  <span className="known-hosts-title">Hosts do grupo salvos:</span>
+                  <span className="known-hosts-title" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    Hosts do grupo salvos:
+                    <span
+                      title="Para validar se existe um host ativo na rede, o Radmin VPN deve estar aberto e ligado."
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: 16,
+                        height: 16,
+                        borderRadius: '50%',
+                        opacity: 0.75,
+                        cursor: 'default',
+                      }}
+                    >
+                      <Info size={13} style={{ pointerEvents: 'none' }} />
+                    </span>
+                  </span>
                   <button
                     type="button"
                     className="icon-btn"

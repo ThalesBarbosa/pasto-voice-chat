@@ -1,6 +1,13 @@
+mod audio_capture;
+
+use audio_capture::{
+    list_screen_audio_apps, start_screen_audio_capture, stop_screen_audio_capture,
+    ScreenAudioCaptureState,
+};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::Manager;
 
@@ -11,6 +18,7 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 struct HostProcessState(Mutex<Option<Child>>);
+struct ClosingState(AtomicBool);
 
 fn search_ancestors_for_script(start: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut current = Some(start);
@@ -69,6 +77,33 @@ fn kill_child_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn stop_all_pasto_processes(app_handle: &tauri::AppHandle) {
+    if let Some(audio_state) = app_handle.try_state::<ScreenAudioCaptureState>() {
+        if let Ok(mut guard) = audio_state.0.lock() {
+            if let Some(mut session) = guard.take() {
+                session.stop();
+            }
+        }
+    }
+    if let Some(state) = app_handle.try_state::<HostProcessState>() {
+        if let Ok(mut guard) = state.0.lock() {
+            if let Some(mut child) = guard.take() {
+                kill_child_tree(&mut child);
+            }
+        }
+    }
+    // Ensure no orphaned local LiveKit SFU process remains running
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/IM", "livekit-server.exe", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 #[tauri::command]
 fn start_local_host(state: tauri::State<HostProcessState>) -> Result<String, String> {
     let mut guard = state
@@ -120,15 +155,50 @@ fn start_local_host(state: tauri::State<HostProcessState>) -> Result<String, Str
 }
 
 #[tauri::command]
-fn stop_local_host(state: tauri::State<HostProcessState>) -> Result<(), String> {
-    let mut guard = state
-        .0
-        .lock()
-        .map_err(|_| "Falha ao acessar estado do processo host.".to_string())?;
-    if let Some(mut child) = guard.take() {
-        kill_child_tree(&mut child);
-    }
+fn stop_local_host(app_handle: tauri::AppHandle) -> Result<(), String> {
+    stop_all_pasto_processes(&app_handle);
     Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RadminVpnStatus {
+    running: bool,
+}
+
+#[tauri::command]
+fn get_radmin_vpn_status() -> RadminVpnStatus {
+    #[cfg(target_os = "windows")]
+    {
+        let running = Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq RvRvpnGui.exe", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| {
+                let text = String::from_utf8_lossy(&o.stdout).to_lowercase();
+                text.contains("rvrvpngui.exe")
+            })
+            .unwrap_or(false);
+
+        RadminVpnStatus { running }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        RadminVpnStatus { running: true }
+    }
+}
+
+#[tauri::command]
+fn confirm_app_close(app_handle: tauri::AppHandle) {
+    stop_all_pasto_processes(&app_handle);
+    app_handle.exit(0);
+}
+
+#[tauri::command]
+fn cancel_app_close(app_handle: tauri::AppHandle) {
+    if let Some(state) = app_handle.try_state::<ClosingState>() {
+        state.0.store(false, Ordering::SeqCst);
+    }
 }
 
 #[tauri::command]
@@ -145,25 +215,62 @@ fn get_local_host_log() -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    {
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !existing.contains("--ignore-certificate-errors") {
+            let updated = if existing.trim().is_empty() {
+                "--ignore-certificate-errors".to_string()
+            } else {
+                format!("{existing} --ignore-certificate-errors")
+            };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", updated);
+        }
+    }
+
     let app = tauri::Builder::default()
         .manage(HostProcessState(Mutex::new(None)))
+        .manage(ScreenAudioCaptureState(Mutex::new(None)))
+        .manage(ClosingState(AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             start_local_host,
             stop_local_host,
-            get_local_host_log
+            confirm_app_close,
+            cancel_app_close,
+            get_local_host_log,
+            get_radmin_vpn_status,
+            list_screen_audio_apps,
+            start_screen_audio_capture,
+            stop_screen_audio_capture
         ])
         .build(tauri::generate_context!())
         .expect("erro ao construir o aplicativo Pasto");
 
     app.run(|app_handle, event| {
-        if let tauri::RunEvent::Exit = event {
-            if let Some(state) = app_handle.try_state::<HostProcessState>() {
-                if let Ok(mut guard) = state.0.lock() {
-                    if let Some(mut child) = guard.take() {
-                        kill_child_tree(&mut child);
+        match event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::CloseRequested { api, .. },
+                ..
+            } => {
+                let already_closing = app_handle
+                    .try_state::<ClosingState>()
+                    .map(|s| s.0.swap(true, Ordering::SeqCst))
+                    .unwrap_or(true);
+
+                if !already_closing {
+                    api.prevent_close();
+                    if let Some(window) = app_handle.get_webview_window(&label) {
+                        let _ = window.eval(
+                            "window.dispatchEvent(new CustomEvent('pasto-before-close'))",
+                        );
                     }
                 }
             }
+            tauri::RunEvent::Exit => {
+                stop_all_pasto_processes(app_handle);
+            }
+            _ => {}
         }
     });
 }

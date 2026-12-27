@@ -395,6 +395,27 @@ export function SettingsModal({ user, settings, onUserUpdated, onChange, onClose
               </div>
 
               <div className="settings-group">
+                <span className="settings-label">Teste de Microfone</span>
+                <div className="mic-test-row">
+                  <button
+                    type="button"
+                    className={`mic-test-btn ${testingMic ? 'active' : ''}`}
+                    onClick={toggleMicTest}
+                  >
+                    <Mic size={16} />
+                    <span>{testingMic ? 'Testando...' : 'Testar Microfone'}</span>
+                  </button>
+                  <div className="mic-test-bar" aria-label="Nível do microfone">
+                    <div
+                      className="mic-test-bar-fill"
+                      style={{ width: `${micLevel}%` }}
+                    />
+                  </div>
+                </div>
+                {testError && <div className="error-banner" style={{ marginTop: 8 }}>{testError}</div>}
+              </div>
+
+              <div className="settings-group">
                 <label className="settings-label" htmlFor="output-device-select">
                   Dispositivo de Saída (Alto-falante)
                 </label>
@@ -436,24 +457,23 @@ export function SettingsModal({ user, settings, onUserUpdated, onChange, onClose
               </div>
 
               <div className="settings-group">
-                <span className="settings-label">Teste de Microfone</span>
-                <div className="mic-test-row">
-                  <button
-                    type="button"
-                    className={`mic-test-btn ${testingMic ? 'active' : ''}`}
-                    onClick={toggleMicTest}
-                  >
-                    <Mic size={16} />
-                    <span>{testingMic ? 'Testando...' : 'Testar Microfone'}</span>
-                  </button>
-                  <div className="mic-test-bar" aria-label="Nível do microfone">
-                    <div
-                      className="mic-test-bar-fill"
-                      style={{ width: `${micLevel}%` }}
-                    />
-                  </div>
+                <div className="settings-slider-header">
+                  <label className="settings-label" htmlFor="sfx-volume-slider">
+                    Volume dos Efeitos Sonoros
+                  </label>
+                  <span className="settings-value">{settings.sfxVolume}%</span>
                 </div>
-                {testError && <div className="error-banner" style={{ marginTop: 8 }}>{testError}</div>}
+                <input
+                  id="sfx-volume-slider"
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={settings.sfxVolume}
+                  onChange={(e) =>
+                    onChange({ ...settings, sfxVolume: Number(e.target.value) })
+                  }
+                  className="settings-range"
+                />
               </div>
             </div>
           )}

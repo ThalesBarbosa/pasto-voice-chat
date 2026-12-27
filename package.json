@@ -12,6 +12,7 @@
     "build": "npm run build:client && npm run build:server",
     "start:server": "npm --prefix server run start",
     "tauri:dev": "npm --prefix client run tauri dev",
-    "tauri:build": "npm --prefix client run tauri build"
+    "tauri:build": "npm run build:server && npm --prefix client run tauri build && npm run package:host",
+    "package:host": "powershell -ExecutionPolicy Bypass -File ./scripts/package-host.ps1"
   }
 }

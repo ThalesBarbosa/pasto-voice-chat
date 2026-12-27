@@ -10,6 +10,8 @@ import { createApiRouter } from './routes.js';
 import { RealtimeHub } from './ws.js';
 
 const store = new PastoStore();
+// Clear any stale host claim left over from an ungraceful shutdown or reboot
+store.releaseHost();
 const hub = new RealtimeHub(store);
 const app = express();
 
@@ -91,3 +93,18 @@ server.listen(CONFIG.port, CONFIG.host, () => {
   }
   console.log(`  LiveKit SFU esperado em: ${CONFIG.livekitUrl}\n`);
 });
+
+function handleShutdown() {
+  try {
+    store.releaseHost();
+  } catch {
+    // Ignore errors during shutdown
+  }
+  server.close(() => {
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 2000).unref();
+}
+
+process.on('SIGINT', handleShutdown);
+process.on('SIGTERM', handleShutdown);
